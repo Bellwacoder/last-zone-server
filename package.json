@@ -1,0 +1,1 @@
+{"description":"Last Zone online multiplayer server (primary + backup, zero dependencies)","engines":{"node":">=18"},"license":"UNLICENSED","main":"server.js","name":"last-zone-server","private":true,"scripts":{"backup":"ROLE=backup PORT=8788 node server.js","primary":"ROLE=primary PORT=8787 node server.js","test":"node test-two-clients.js"},"version":"1.0.0"}
