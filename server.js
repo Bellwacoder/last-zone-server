@@ -1,15 +1,31 @@
 #!/usr/bin/env node
 /* ============================================================
-   LAST ZONE — online multiplayer server
+   LAST ZONE — online multiplayer + account server (v2)
    Zero dependencies: pure Node.js (http + crypto) WebSocket
    implementation, so the same package runs anywhere Node 18+
-   runs — the owner's computer (PRIMARY) and Rolo's computer
-   (BACKUP). The game client health-checks both, connects to
-   the primary first and fails over to the backup automatically.
+   runs (Railway in production).
 
-   Run primary:  ROLE=primary PORT=8787 node server.js
-   Run backup:   ROLE=backup  PORT=8788 node server.js
-   Health:       GET /health  -> {ok,role,rooms,players,...}
+   v2 adds:
+   - Accounts: username + password (scrypt-hashed, salted),
+     session tokens (hashed at rest), login on any device.
+   - Cloud save: the whole game save (coins, S coins, purchases,
+     inventory, profile, settings, progress) stored per account
+     and restored on any device after login.
+   - Party play in the REAL modes/maps: the host's selected
+     mode (classic/quick/longshot/tdm) + map launch for the
+     whole party together (plane + parachute in battle royale).
+   - Authoritative damage: the server owns hp / knocked / bleed /
+     death / revive / TDM respawn and broadcasts every change to
+     the whole party, so a kill looks identical on every phone.
+
+   PERSISTENT STORAGE (important): accounts + cloud saves live in
+   DATA_FILE. On Railway the container filesystem is EPHEMERAL —
+   attach a Volume (mount path /data) and set
+   DATA_FILE=/data/last-zone-data.json, otherwise every redeploy
+   wipes accounts. If /data exists it is used automatically.
+
+   Run:  PORT=8787 node server.js
+   Health: GET /health -> {ok,version,rooms,playersOnline,...}
    ============================================================ */
 "use strict";
 const http = require("http");
@@ -21,17 +37,26 @@ const PORT = parseInt(process.env.PORT || "8787", 10);
 const HOST = process.env.HOST || "0.0.0.0";
 const ROLE = (process.env.ROLE || "primary").toLowerCase();
 const DATA_FILE = process.env.DATA_FILE ||
-  path.join(__dirname, "data-" + ROLE + ".json");
-const MAX_ROOM = 16;
-const GRACE_MS = 30000; /* reconnect window after a drop */
-const VERSION = "1.0.0";
+  (fs.existsSync("/data")
+    ? "/data/last-zone-data.json"
+    : path.join(__dirname, "data-" + ROLE + ".json"));
+const MAX_ROOM = 4; /* one squad */
+const GRACE_MS = 120000; /* reconnect window mid-match (network drop) */
+const VERSION = "2.0.0";
+const CAPS = ["auth", "cloud", "authdmg", "party"];
+const MODES = ["classic", "quick", "longshot", "tdm"];
+const MAPS = ["last", "desert", "snow", "small", "volcano"];
+const SESSION_MS = 180 * 24 * 3600 * 1000;
+const MAX_SAVE_BYTES = 600 * 1024;
 
-/* ---------- persistent registry: names, friends, requests ---------- */
-let store = { players: {}, friends: {}, requests: {}, aliases: {} };
+/* ---------- persistent store: players, friends, accounts ---------- */
+let store = { players: {}, friends: {}, requests: {}, aliases: {},
+  accounts: {}, uidAccount: {}, names: {} };
 try {
   const raw = JSON.parse(fs.readFileSync(DATA_FILE, "utf8"));
   if (raw && typeof raw === "object") store = Object.assign(store, raw);
-  ["players", "friends", "requests", "aliases"].forEach((k) => {
+  ["players", "friends", "requests", "aliases", "accounts",
+   "uidAccount", "names"].forEach((k) => {
     if (!store[k] || typeof store[k] !== "object" || Array.isArray(store[k]))
       store[k] = {};
   });
@@ -42,11 +67,22 @@ function saveStore() {
   saveTimer = setTimeout(() => {
     saveTimer = null;
     try {
+      fs.mkdirSync(path.dirname(DATA_FILE), { recursive: true });
       fs.writeFileSync(DATA_FILE + ".tmp", JSON.stringify(store));
       fs.renameSync(DATA_FILE + ".tmp", DATA_FILE);
     } catch (e) { console.error("save failed", e.message); }
   }, 400);
 }
+function flushStore() {
+  if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+  try {
+    fs.mkdirSync(path.dirname(DATA_FILE), { recursive: true });
+    fs.writeFileSync(DATA_FILE + ".tmp", JSON.stringify(store));
+    fs.renameSync(DATA_FILE + ".tmp", DATA_FILE);
+  } catch (e) { /* shutting down */ }
+}
+process.on("SIGTERM", () => { flushStore(); process.exit(0); });
+process.on("SIGINT", () => { flushStore(); process.exit(0); });
 
 /* ---------- live state ---------- */
 const clients = new Map(); /* playerId -> conn (online only) */
@@ -54,14 +90,36 @@ const rooms = new Map();   /* code -> room */
 const startedAt = Date.now();
 
 function now() { return Date.now(); }
+function sha256(s) {
+  return crypto.createHash("sha256").update(String(s)).digest("hex");
+}
 function cleanName(n) {
   return String(n || "PLAYER").replace(/[^\w \-]/g, "").slice(0, 16) || "PLAYER";
 }
-/* Friend ID === numeric UID. cleanUid is the only identity a
-   client may connect as. cleanId additionally resolves a legacy
-   LZ-XXXXXX id through the alias table (created only after a
-   token-checked migration) so old saved friend lists keep working
-   until everyone has connected once with their UID. */
+/* unique online nickname: one name = one UID, server-enforced.
+   Account username wins; guests keep their chosen name unless
+   taken, then a UID suffix makes it unique. Never plain PLAYER. */
+function uniqueName(desired, uid) {
+  let base = cleanName(desired).replace(/\s+/g, "_");
+  if (!base || base.toUpperCase() === "PLAYER")
+    base = "PLAYER_" + String(uid).slice(-4);
+  const owner = store.names[base.toLowerCase()];
+  if (!owner || owner === uid) return base;
+  let cand = base.slice(0, 11) + "_" + String(uid).slice(-4);
+  let n = 2;
+  while (store.names[cand.toLowerCase()] &&
+         store.names[cand.toLowerCase()] !== uid) {
+    cand = base.slice(0, 9) + "_" + String(uid).slice(-4) + n;
+    n++;
+  }
+  return cand;
+}
+function claimName(name, uid) {
+  for (const k of Object.keys(store.names))
+    if (store.names[k] === uid && k !== name.toLowerCase())
+      delete store.names[k];
+  store.names[name.toLowerCase()] = uid;
+}
 function cleanUid(id) {
   id = String(id || "").replace(/[\s-]/g, "");
   return /^[0-9]{9,15}$/.test(id) ? id : null;
@@ -77,10 +135,27 @@ function cleanId(id) {
   if (!legacy) return null;
   return store.aliases[legacy] || legacy;
 }
-/* Move a legacy LZ- identity onto its numeric UID: friends,
-   requests and every reference in other players' lists. Caller
-   must already have verified the private token matches BOTH the
-   legacy record and any existing UID record. */
+function newUid() {
+  let uid;
+  do {
+    uid = String(100000000 + Math.floor(Math.random() * 900000000));
+  } while (store.players[uid] || store.uidAccount[uid]);
+  return uid;
+}
+/* map field may arrive as "mode|map" (v1-server-compatible encoding
+   the client uses so mode+map survive any server version) */
+function parseMapMode(m, room) {
+  let map = String((m && m.map) || (room && room.map) || "last");
+  let mode = String((m && m.mode) || (room && room.mode) || "classic");
+  if (map.indexOf("|") >= 0) {
+    const parts = map.split("|");
+    if (MODES.includes(parts[0])) mode = parts[0];
+    map = parts[1] || map;
+  }
+  if (!MAPS.includes(map)) map = "last";
+  if (!MODES.includes(mode)) mode = "classic";
+  return { map, mode };
+}
 function migrateLegacyId(legacyId, uid) {
   if (!legacyId || legacyId === uid || !store.players[legacyId]) return;
   const remap = (arr, self) => [...new Set((arr || []).map(
@@ -138,11 +213,13 @@ function notifyFriendsOf(playerId) {
 function roomView(room) {
   return {
     t: "room_state", code: room.code, hostId: room.hostId,
-    map: room.map, started: room.started,
+    map: room.map, mode: room.mode, started: room.started,
+    seed: room.seed, startAt: room.startAt, serverTime: now(),
     players: [...room.players.values()].map((p) => ({
       id: p.id, name: p.name, ready: p.ready, alive: p.alive,
-      hp: Math.round(p.hp), host: p.id === room.hostId,
-      online: clients.has(p.id), kills: p.kills
+      hp: Math.round(p.hp), knocked: !!p.knocked,
+      host: p.id === room.hostId, team: p.team || "blue",
+      online: clients.has(p.id), kills: p.kills, deaths: p.deaths || 0
     }))
   };
 }
@@ -151,51 +228,118 @@ function broadcastRoom(room, obj, exceptId) {
     if (p.id !== exceptId) send(clients.get(p.id), obj);
   });
 }
-function aliveCount(room) {
+function roomAlive(room) {
   let n = 0;
   room.players.forEach((p) => { if (p.alive) n++; });
   return n;
 }
-function checkWinner(room) {
-  if (!room.started || room.winnerSent || room.startedWith < 2) return;
-  const alive = [...room.players.values()].filter((p) => p.alive);
-  if (alive.length === 1) {
-    room.winnerSent = true;
-    broadcastRoom(room, {
-      t: "winner", id: alive[0].id, name: alive[0].name,
-      kills: alive[0].kills
-    });
-    console.log(`[${ROLE}] room ${room.code} winner ${alive[0].name}`);
-  } else if (alive.length === 0) {
-    room.winnerSent = true;
-    broadcastRoom(room, { t: "winner", id: null, name: null, kills: 0 });
-  }
+/* ---------- authoritative damage / knock / death ---------- */
+function teammatesUp(room, victim) {
+  let n = 0;
+  room.players.forEach((p) => {
+    if (p.id !== victim.id && p.alive && !p.knocked) n++;
+  });
+  return n + (victim.botSquadAlive || 0);
+}
+function broadcastDamage(room, victim, extra) {
+  broadcastRoom(room, Object.assign({
+    t: "damage", targetId: victim.id, targetName: victim.name,
+    hp: Math.round(victim.hp), knocked: !!victim.knocked,
+    bleed: Math.max(0, Math.round(victim.bleed || 0)),
+    alive: victim.alive
+  }, extra || {}));
 }
 function killPlayer(room, victim, killer, cause, weapon) {
   if (!victim.alive) return;
-  victim.alive = false; victim.hp = 0;
-  const alive = aliveCount(room);
+  victim.alive = false; victim.knocked = false;
+  victim.hp = 0; victim.bleed = 0;
+  victim.deaths = (victim.deaths || 0) + 1;
   if (killer && killer.id !== victim.id) killer.kills++;
+  if (room.mode === "tdm") {
+    /* party plays blue; a real player's death is a red point on
+       every phone (bot points stay local to each phone) */
+    room.tdmScore.red++;
+  }
   broadcastRoom(room, {
     t: "player_died", id: victim.id, name: victim.name,
     killerId: killer ? killer.id : null,
-    killerName: killer ? killer.name : (cause || "ZONE"),
+    killerName: killer ? killer.name : (victim.lastAttackerName ||
+      cause || "ZONE"),
     cause: cause || "shot", weapon: weapon || "",
-    alive, placement: alive + 1
+    alive: roomAlive(room), mode: room.mode,
+    tdmScore: room.tdmScore
   });
   broadcastRoom(room, roomView(room));
-  checkWinner(room);
+  console.log(`[${ROLE}] room ${room.code} ${victim.name} died ` +
+    `(${cause || "shot"} by ${killer ? killer.name : "—"})`);
 }
+function applyDamage(room, victim, dmg, killer, cause, weapon, head, fromPos) {
+  if (!room.started || !victim.alive) return;
+  dmg = Math.max(0, Math.min(200, Number(dmg) || 0));
+  if (dmg <= 0) return;
+  if (killer && killer.id !== victim.id) {
+    victim.lastHitBy = killer.id;
+    victim.lastHitAt = now();
+    victim.lastAttackerName = killer.name;
+  }
+  const meta = {
+    dmg: Math.round(dmg), head: !!head, weapon: weapon || "",
+    cause: cause || "shot",
+    fromId: killer ? killer.id : null,
+    fromName: killer ? killer.name : (victim.lastAttackerName || cause || ""),
+    x: fromPos ? fromPos.x : null, z: fromPos ? fromPos.z : null
+  };
+  if (victim.knocked) {
+    victim.bleed = Math.max(0, (victim.bleed || 0) - dmg * 0.25);
+    broadcastDamage(room, victim, meta);
+    if (victim.bleed <= 0)
+      killPlayer(room, victim,
+        victim.lastHitBy ? room.players.get(victim.lastHitBy) : killer,
+        cause, weapon);
+    return;
+  }
+  victim.hp -= dmg;
+  if (victim.hp <= 0) {
+    if (room.mode !== "tdm" && teammatesUp(room, victim) > 0) {
+      victim.knocked = true; victim.hp = 1; victim.bleed = 60;
+      broadcastDamage(room, victim, Object.assign({}, meta,
+        { knockedNow: true }));
+      broadcastRoom(room, roomView(room));
+      console.log(`[${ROLE}] room ${room.code} ${victim.name} KNOCKED`);
+      return;
+    }
+    victim.hp = 0;
+    broadcastDamage(room, victim, meta);
+    killPlayer(room, victim, killer, cause, weapon);
+    return;
+  }
+  broadcastDamage(room, victim, meta);
+}
+/* bleed-out tick: knocked players die on the server clock, the
+   same moment on every phone */
+setInterval(() => {
+  rooms.forEach((room) => {
+    if (!room.started) return;
+    room.players.forEach((p) => {
+      if (!p.alive || !p.knocked) return;
+      const rescuePossible = teammatesUp(room, p) > 0;
+      p.bleed -= rescuePossible ? 0.5 : 10; /* no squad up: ~3s */
+      if (p.bleed <= 0) {
+        killPlayer(room, p,
+          p.lastHitBy ? room.players.get(p.lastHitBy) : null,
+          "BLEED OUT", "");
+      }
+    });
+  });
+}, 500);
 function leaveRoom(conn, silent) {
   const room = conn.room;
   if (!room) return;
   conn.room = null;
   const p = room.players.get(conn.playerId);
   if (p) {
-    if (room.started && p.alive && !silent) {
-      /* leaving mid-match counts as a death */
+    if (room.started && p.alive && !silent)
       killPlayer(room, p, null, "LEFT");
-    }
     room.players.delete(conn.playerId);
   }
   if (room.players.size === 0) { rooms.delete(room.code); return; }
@@ -207,7 +351,6 @@ function leaveRoom(conn, silent) {
     });
   }
   broadcastRoom(room, roomView(room));
-  checkWinner(room);
 }
 function joinRoom(conn, room) {
   if (conn.room && conn.room !== room) leaveRoom(conn, true);
@@ -216,8 +359,10 @@ function joinRoom(conn, room) {
   if (!p) {
     p = {
       id: conn.playerId, name: conn.name, ready: false,
-      alive: !room.started, hp: 100, kills: 0,
-      x: 0, y: 0, z: 0, lastHitBy: null, graceTimer: null
+      alive: !room.started, hp: 100, kills: 0, deaths: 0,
+      knocked: false, bleed: 0, team: "blue", botSquadAlive: 0,
+      x: 0, y: 0, z: 0, hasPos: false, lastHitBy: null,
+      lastHitAt: 0, lastAttackerName: "", graceTimer: null, lobby: false
     };
     room.players.set(conn.playerId, p);
   }
@@ -225,6 +370,172 @@ function joinRoom(conn, room) {
   if (p.graceTimer) { clearTimeout(p.graceTimer); p.graceTimer = null; }
   broadcastRoom(room, roomView(room));
   return p;
+}
+function matchResumedMsg(room, me) {
+  return {
+    t: "match_resumed", code: room.code, map: room.map, mode: room.mode,
+    seed: room.seed, startAt: room.startAt, hostId: room.hostId,
+    serverTime: now(), tdmScore: room.tdmScore,
+    myHp: Math.round(me.hp), myKnocked: !!me.knocked, myAlive: me.alive,
+    players: [...room.players.values()].map((p) => ({
+      id: p.id, name: p.name, hp: Math.round(p.hp),
+      knocked: !!p.knocked, alive: p.alive, kills: p.kills,
+      team: p.team || "blue", online: clients.has(p.id)
+    }))
+  };
+}
+
+/* ---------- accounts: username + password, cloud save ---------- */
+function hashPassword(password, salt) {
+  return new Promise((resolve, reject) => {
+    crypto.scrypt(String(password), salt, 64,
+      { N: 16384, r: 8, p: 1 }, (err, key) => {
+        if (err) reject(err); else resolve(key.toString("hex"));
+      });
+  });
+}
+function cleanUsername(u) {
+  u = String(u || "").trim();
+  return /^[A-Za-z0-9_]{3,16}$/.test(u) ? u : null;
+}
+function cloudInfo(acc) {
+  return acc ? {
+    hasSave: !!acc.save, rev: acc.saveRev || 0,
+    updatedAt: acc.saveAt || 0
+  } : null;
+}
+function makeSession(acc) {
+  const token = crypto.randomBytes(32).toString("hex");
+  acc.sessions = acc.sessions || {};
+  const t = now();
+  Object.keys(acc.sessions).forEach((k) => {
+    if (acc.sessions[k] < t) delete acc.sessions[k];
+  });
+  acc.sessions[sha256(token)] = t + SESSION_MS;
+  saveStore();
+  return token;
+}
+function accountForSession(uid, session) {
+  if (!uid || !session) return null;
+  const user = store.uidAccount[uid];
+  const acc = user ? store.accounts[user] : null;
+  if (!acc || !acc.sessions) return null;
+  const exp = acc.sessions[sha256(session)];
+  return exp && exp > now() ? acc : null;
+}
+function authRateOk(conn) {
+  const t = now();
+  conn.authTimes = (conn.authTimes || []).filter((x) => t - x < 60000);
+  if (conn.authTimes.length >= 12) return false;
+  conn.authTimes.push(t);
+  return true;
+}
+async function handleAuth(conn, m) {
+  if (!authRateOk(conn)) {
+    send(conn, { t: "auth_error", msg: "Too many tries — wait a minute" });
+    return;
+  }
+  const username = cleanUsername(m.username);
+  const password = String(m.password || "");
+  if (!username || password.length < 6 || password.length > 72) {
+    send(conn, { t: "auth_error",
+      msg: "Username 3-16 letters/numbers, password 6+ characters" });
+    return;
+  }
+  const key = username.toLowerCase();
+  if (m.t === "auth_register") {
+    if (store.accounts[key]) {
+      send(conn, { t: "auth_error",
+        msg: "Username taken — login instead" });
+      return;
+    }
+    /* Claim this device's current UID (progress + friends carry
+       over) only if the private device token proves ownership. */
+    let uid = null;
+    const claimUid = cleanUid(m.claimUid);
+    const claimToken = String(m.claimToken || "");
+    if (claimUid && !store.uidAccount[claimUid]) {
+      const known = store.players[claimUid];
+      if (!known || !known.tokenHash ||
+          (claimToken.length >= 24 &&
+           known.tokenHash === sha256(claimToken)))
+        uid = claimUid;
+    }
+    if (!uid) uid = newUid();
+    const salt = crypto.randomBytes(16).toString("hex");
+    const pass = await hashPassword(password, salt);
+    const acc = {
+      username, uid, name: username, salt, pass,
+      created: now(), save: null, saveRev: 0, saveAt: 0, sessions: {}
+    };
+    store.accounts[key] = acc;
+    store.uidAccount[uid] = key;
+    claimName(username, uid); /* account username is the nickname */
+    if (!store.players[uid])
+      store.players[uid] = { name: acc.name, seen: now() };
+    const session = makeSession(acc);
+    conn.account = key;
+    saveStore();
+    console.log(`[${ROLE}] account registered ${username} uid ${uid}`);
+    send(conn, { t: "auth_ok", action: "register", username,
+      uid, session, cloud: cloudInfo(acc) });
+    return;
+  }
+  if (m.t === "auth_login") {
+    const acc = store.accounts[key];
+    /* same work + same message whether user exists or not */
+    const salt = acc ? acc.salt : "0".repeat(32);
+    const hash = await hashPassword(password, salt);
+    const okPass = acc && crypto.timingSafeEqual(
+      Buffer.from(hash, "hex"), Buffer.from(acc.pass, "hex"));
+    if (!okPass) {
+      send(conn, { t: "auth_error",
+        msg: "Wrong username or password" });
+      return;
+    }
+    /* bind this device's token so hello works on this phone */
+    const deviceToken = String(m.deviceToken || "");
+    if (deviceToken.length >= 24) {
+      store.players[acc.uid] = Object.assign(
+        {}, store.players[acc.uid],
+        { name: acc.name, seen: now(),
+          tokenHash: sha256(deviceToken) });
+    }
+    const session = makeSession(acc);
+    conn.account = key;
+    saveStore();
+    console.log(`[${ROLE}] account login ${acc.username} uid ${acc.uid}`);
+    send(conn, { t: "auth_ok", action: "login",
+      username: acc.username, uid: acc.uid, session,
+      cloud: cloudInfo(acc) });
+    return;
+  }
+  if (m.t === "auth_change_password") {
+    const acc = conn.account ? store.accounts[conn.account] : null;
+    const next = String(m.newPassword || "");
+    if (!acc) {
+      send(conn, { t: "auth_error", msg: "Login first" }); return;
+    }
+    const hash = await hashPassword(password, acc.salt);
+    if (!crypto.timingSafeEqual(Buffer.from(hash, "hex"),
+        Buffer.from(acc.pass, "hex"))) {
+      send(conn, { t: "auth_error", msg: "Current password is wrong" });
+      return;
+    }
+    if (next.length < 6 || next.length > 72) {
+      send(conn, { t: "auth_error",
+        msg: "New password needs 6+ characters" });
+      return;
+    }
+    acc.salt = crypto.randomBytes(16).toString("hex");
+    acc.pass = await hashPassword(next, acc.salt);
+    acc.sessions = {}; /* other devices must login again */
+    const session = makeSession(acc);
+    saveStore();
+    send(conn, { t: "auth_ok", action: "change_password",
+      username: acc.username, uid: acc.uid, session,
+      cloud: cloudInfo(acc) });
+  }
 }
 
 /* ---------- message handling ---------- */
@@ -243,68 +554,75 @@ function num(v, lo, hi) {
 }
 function handle(conn, m) {
   if (!m || typeof m.t !== "string") return;
+  if (m.t === "auth_register" || m.t === "auth_login" ||
+      m.t === "auth_change_password") {
+    handleAuth(conn, m).catch((e) => {
+      console.error("auth error", e);
+      send(conn, { t: "auth_error", msg: "Server error — try again" });
+    });
+    return;
+  }
   if (m.t === "hello") {
-    /* Identity is the numeric UID, which is also the Friend ID. */
     const id = cleanUid(m.playerId);
     if (!id) {
-      send(conn, {
-        t: "error", code: "auth",
-        msg: "AUTH FAILED: Friend ID must be your numeric UID"
-      });
+      send(conn, { t: "error", code: "auth",
+        msg: "AUTH FAILED: Friend ID must be your numeric UID" });
       conn.close();
       return;
     }
-    /* UID/Friend ID is public; a private token proves ownership.
-       First connect claims the UID, later connects must match —
-       knowing someone's UID alone cannot impersonate them. */
     const token = String(m.token || "");
-    const tokenHash = token.length >= 24
-      ? crypto.createHash("sha256").update(token).digest("hex") : null;
-    if (!tokenHash) {
-      send(conn, {
-        t: "error", code: "auth",
-        msg: "AUTH FAILED: private token required"
-      });
+    const tokenHash = token.length >= 24 ? sha256(token) : null;
+    const sessionAcc = accountForSession(id, m.session);
+    if (!tokenHash && !sessionAcc) {
+      send(conn, { t: "error", code: "auth",
+        msg: "AUTH FAILED: private token required" });
       conn.close();
       return;
     }
     const known = store.players[id];
-    if (known && known.tokenHash && known.tokenHash !== tokenHash) {
-      send(conn, {
-        t: "error", code: "auth",
-        msg: "AUTH FAILED: this UID belongs to another device"
-      });
+    if (known && known.tokenHash && tokenHash &&
+        known.tokenHash !== tokenHash && !sessionAcc) {
+      send(conn, { t: "error", code: "auth",
+        msg: "AUTH FAILED: this UID belongs to another device — " +
+          "login with your account to use it here" });
       conn.close();
       return;
     }
-    /* Saved-data migration: an old LZ- id may be folded into the
-       UID only when the same private token owns that record. */
     const legacyId = cleanLegacyId(m.legacyId);
     const legacyKnown = legacyId ? store.players[legacyId] : null;
-    if (legacyKnown && legacyKnown.tokenHash &&
+    if (legacyKnown && legacyKnown.tokenHash && tokenHash &&
         legacyKnown.tokenHash !== tokenHash) {
-      send(conn, {
-        t: "error", code: "auth",
-        msg: "AUTH FAILED: legacy ID belongs to another device"
-      });
+      send(conn, { t: "error", code: "auth",
+        msg: "AUTH FAILED: legacy ID belongs to another device" });
       conn.close();
       return;
     }
     if (legacyKnown) migrateLegacyId(legacyId, id);
-    /* same player reconnecting: replace the stale socket */
     const old = clients.get(id);
     if (old && old !== conn) { old.replaced = true; old.close(); }
     conn.playerId = id;
-    conn.name = cleanName(m.name);
+    const accForName = sessionAcc;
+    conn.name = accForName
+      ? accForName.username
+      : uniqueName(m.name, id);
+    claimName(conn.name, id);
+    if (sessionAcc) conn.account = store.uidAccount[id];
+    else if (conn.account &&
+             store.accounts[conn.account] &&
+             store.accounts[conn.account].uid !== id)
+      conn.account = null;
     clients.set(id, conn);
     store.players[id] = {
       name: conn.name, seen: now(),
-      tokenHash: (known && known.tokenHash) || tokenHash
+      tokenHash: tokenHash || (known && known.tokenHash) || null
     };
     saveStore();
+    const acc = conn.account ? store.accounts[conn.account] : null;
     send(conn, {
       t: "welcome", playerId: id, name: conn.name, role: ROLE,
-      version: VERSION, serverTime: now(),
+      version: VERSION, caps: CAPS, serverTime: now(),
+      account: acc ? acc.username : null,
+      cloud: cloudInfo(acc),
       friends: friendList(id),
       requests: (store.requests[id] || []).map((fid) => ({
         id: fid, name: (store.players[fid] || {}).name || fid,
@@ -312,28 +630,24 @@ function handle(conn, m) {
       }))
     });
     notifyFriendsOf(id);
-    /* failover / reconnect: recreate or rejoin the room we were in */
     if (m.rejoin && m.rejoin.code) {
       const code = String(m.rejoin.code).toUpperCase().slice(0, 6);
       let room = rooms.get(code);
       if (!room) {
+        const mm = parseMapMode(m.rejoin, null);
         room = {
-          code, hostId: id, map: String(m.rejoin.map || "last").slice(0, 20),
-          started: !!m.rejoin.matchStarted, winnerSent: false,
-          startedWith: Math.max(2, m.rejoin.players || 2),
-          players: new Map(), seed: (Math.random() * 1e9) | 0
+          code, hostId: id, map: mm.map, mode: mm.mode,
+          started: !!m.rejoin.matchStarted, startedWith: 0,
+          players: new Map(), seed: (Math.random() * 1e9) | 0,
+          startAt: now(), tdmScore: { blue: 0, red: 0 }
         };
         rooms.set(code, room);
         console.log(`[${ROLE}] room ${code} recreated by rejoin (${conn.name})`);
       }
       const p = joinRoom(conn, room);
       if (room.started) {
-        p.alive = m.rejoin.alive !== false;
-        p.hp = num(m.rejoin.hp != null ? m.rejoin.hp : 100, 0, 100);
-        if (!p.alive) p.hp = 0;
-        send(conn, {
-          t: "match_resumed", code, map: room.map, hostId: room.hostId
-        });
+        /* server hp/knocked/alive win over the client's memory */
+        send(conn, matchResumedMsg(room, p));
         broadcastRoom(room, roomView(room));
       }
     }
@@ -348,30 +662,117 @@ function handle(conn, m) {
       send(conn, { t: "pong", at: m.at, serverTime: now() });
       break;
 
+    case "name_check": {
+      const want = cleanName(m.name).replace(/\s+/g, "_");
+      const owner = store.names[want.toLowerCase()];
+      send(conn, { t: "name_result", check: true,
+        available: !owner || owner === conn.playerId,
+        name: want });
+      break;
+    }
+    case "set_name": {
+      if (conn.account) {
+        send(conn, { t: "name_result", ok: false,
+          name: store.accounts[conn.account].username,
+          msg: "Your account username is your online name" });
+        break;
+      }
+      const final = uniqueName(m.name, conn.playerId);
+      conn.name = final;
+      claimName(final, conn.playerId);
+      if (store.players[conn.playerId])
+        store.players[conn.playerId].name = final;
+      if (me) me.name = final;
+      saveStore();
+      send(conn, { t: "name_result", ok: true, name: final,
+        msg: final === cleanName(m.name).replace(/\s+/g, "_")
+          ? "" : "Name taken — you are " + final });
+      if (room) broadcastRoom(room, roomView(room));
+      notifyFriendsOf(conn.playerId);
+      break;
+    }
+    /* ----- cloud save ----- */
+    case "cloud_pull": {
+      const acc = conn.account ? store.accounts[conn.account] : null;
+      if (!acc) { send(conn, { t: "cloud_error",
+        msg: "Login to use cloud save" }); break; }
+      if (!acc.save) { send(conn, { t: "cloud_empty",
+        cloud: cloudInfo(acc) }); break; }
+      send(conn, { t: "cloud_save", rev: acc.saveRev,
+        updatedAt: acc.saveAt, blob: acc.save });
+      break;
+    }
+    case "cloud_push": {
+      const acc = conn.account ? store.accounts[conn.account] : null;
+      if (!acc) { send(conn, { t: "cloud_error",
+        msg: "Login to use cloud save" }); break; }
+      if (!rateOk(conn, "cloud", 2)) break;
+      const blob = m.blob;
+      if (!blob || typeof blob !== "object" || Array.isArray(blob)) {
+        send(conn, { t: "cloud_error", msg: "Bad save data" }); break;
+      }
+      let size = 0;
+      try { size = JSON.stringify(blob).length; } catch (e) { size = 0; }
+      if (!size || size > MAX_SAVE_BYTES) {
+        send(conn, { t: "cloud_error", msg: "Save too large" }); break;
+      }
+      const updatedAt = num(m.updatedAt, 0, now() + 86400000) || now();
+      if (acc.save && updatedAt < acc.saveAt) {
+        /* another device saved newer progress: send it back */
+        send(conn, { t: "cloud_save", rev: acc.saveRev,
+          updatedAt: acc.saveAt, blob: acc.save, conflict: true });
+        break;
+      }
+      acc.save = blob;
+      acc.saveAt = updatedAt;
+      acc.saveRev = (acc.saveRev || 0) + 1;
+      saveStore();
+      send(conn, { t: "cloud_saved", rev: acc.saveRev,
+        updatedAt: acc.saveAt });
+      break;
+    }
+    case "auth_logout": {
+      const acc = conn.account ? store.accounts[conn.account] : null;
+      if (acc && m.session && acc.sessions)
+        delete acc.sessions[sha256(m.session)];
+      conn.account = null;
+      saveStore();
+      send(conn, { t: "auth_logged_out" });
+      break;
+    }
+
+    /* ----- party / room ----- */
     case "create_room": {
       if (room) leaveRoom(conn, true);
+      const mm = parseMapMode(m, null);
       const r = {
         code: roomCode(), hostId: conn.playerId,
-        map: String(m.map || "last").slice(0, 20),
-        started: false, winnerSent: false, startedWith: 0,
-        players: new Map(), seed: (Math.random() * 1e9) | 0
+        map: mm.map, mode: mm.mode,
+        started: false, startedWith: 0,
+        players: new Map(), seed: (Math.random() * 1e9) | 0,
+        startAt: 0, tdmScore: { blue: 0, red: 0 }
       };
       rooms.set(r.code, r);
       joinRoom(conn, r);
-      console.log(`[${ROLE}] room ${r.code} created by ${conn.name}`);
+      console.log(`[${ROLE}] room ${r.code} created by ${conn.name} ` +
+        `(${r.mode} on ${r.map})`);
       break;
     }
     case "join_room": {
       const code = String(m.code || "").toUpperCase().trim();
       const r = rooms.get(code);
-      if (!r) { send(conn, { t: "error", msg: "Room " + code + " not found on " + ROLE + " server" }); break; }
+      if (!r) { send(conn, { t: "error",
+        msg: "Party " + code + " not found" }); break; }
       if (r.started && !r.players.has(conn.playerId)) {
-        send(conn, { t: "error", msg: "Match already started in " + code }); break;
+        send(conn, { t: "error",
+          msg: "Match already started in " + code }); break;
       }
       if (r.players.size >= MAX_ROOM && !r.players.has(conn.playerId)) {
-        send(conn, { t: "error", msg: "Room is full (" + MAX_ROOM + ")" }); break;
+        send(conn, { t: "error", msg: "Party is full (" + MAX_ROOM + ")" });
+        break;
       }
-      joinRoom(conn, r);
+      const p = joinRoom(conn, r);
+      if (r.started) send(conn, matchResumedMsg(r, p));
       break;
     }
     case "leave_room":
@@ -379,78 +780,170 @@ function handle(conn, m) {
       send(conn, { t: "left_room" });
       notifyFriendsOf(conn.playerId);
       break;
-    case "ready":
-      if (me) { me.ready = !!m.ready; broadcastRoom(room, roomView(room)); }
-      break;
-    case "set_map":
-      if (room && room.hostId === conn.playerId && !room.started) {
-        room.map = String(m.map || "last").slice(0, 20);
+    case "to_lobby": {
+      /* back in the lobby after a match; party stays together.
+         Leaving a live match alive counts as a death. */
+      if (room && me) {
+        if (room.started && me.alive) killPlayer(room, me, null, "LEFT");
+        me.lobby = true; me.ready = false;
+        const allBack = [...room.players.values()].every(
+          (p) => p.lobby || !clients.has(p.id));
+        if (allBack) {
+          room.started = false;
+          room.players.forEach((p) => {
+            p.alive = true; p.hp = 100; p.knocked = false;
+            p.bleed = 0; p.lobby = false;
+          });
+        }
         broadcastRoom(room, roomView(room));
       }
       break;
+    }
+    case "ready":
+      if (me) { me.ready = !!m.ready; broadcastRoom(room, roomView(room)); }
+      break;
+    case "set_room":
+    case "set_map": {
+      if (room && room.hostId === conn.playerId && !room.started) {
+        const mm = parseMapMode(m, room);
+        room.map = mm.map; room.mode = mm.mode;
+        broadcastRoom(room, roomView(room));
+      }
+      break;
+    }
     case "start_match": {
       if (!room || room.hostId !== conn.playerId) {
         send(conn, { t: "error", msg: "Only the host can start" }); break;
       }
-      if (room.started && !room.winnerSent) break;
-      room.map = String(m.map || room.map).slice(0, 20);
-      room.started = true; room.winnerSent = false;
+      const mm = parseMapMode(m, room);
+      room.map = mm.map; room.mode = mm.mode;
+      room.started = true;
       room.seed = (Math.random() * 1e9) | 0;
-      const list = [...room.players.values()];
+      room.startAt = now() + 7000; /* everyone loads, then plane */
+      room.tdmScore = { blue: 0, red: 0 };
+      const list = [...room.players.values()]
+        .filter((p) => clients.has(p.id));
       room.startedWith = list.length;
-      list.forEach((p) => { p.alive = true; p.hp = 100; p.kills = 0; p.lastHitBy = null; });
+      list.forEach((p) => {
+        p.alive = true; p.hp = 100; p.kills = 0; p.deaths = 0;
+        p.knocked = false; p.bleed = 0; p.lastHitBy = null;
+        p.lastAttackerName = ""; p.lobby = false; p.team = "blue";
+        p.hasPos = false;
+      });
       broadcastRoom(room, {
         t: "match_start", code: room.code, map: room.map,
-        seed: room.seed, hostId: room.hostId,
-        players: list.map((p, i) => ({ id: p.id, name: p.name, spawn: i }))
+        mode: room.mode, seed: room.seed, startAt: room.startAt,
+        serverTime: now(), hostId: room.hostId,
+        players: list.map((p, i) => ({
+          id: p.id, name: p.name, spawn: i, team: "blue" }))
       });
       broadcastRoom(room, roomView(room));
       notifyFriendsOf(conn.playerId);
-      console.log(`[${ROLE}] room ${room.code} match started, ${list.length} players, map ${room.map}`);
+      console.log(`[${ROLE}] room ${room.code} ${room.mode} started, ` +
+        `${list.length} players, map ${room.map}`);
       break;
     }
     case "state": {
       if (!room || !me || !rateOk(conn, "state", 30)) break;
       me.x = num(m.x, -4000, 4000); me.y = num(m.y, -50, 600);
-      me.z = num(m.z, -4000, 4000);
-      if (typeof m.hp === "number") me.hp = num(m.hp, 0, 100);
+      me.z = num(m.z, -4000, 4000); me.hasPos = true;
+      me.botSquadAlive = Math.max(0, Math.min(3, m.squad | 0));
       broadcastRoom(room, {
         t: "peer_state", id: conn.playerId,
         x: me.x, y: me.y, z: me.z,
         yaw: num(m.yaw, -10, 10), pitch: num(m.pitch, -2, 2),
-        hp: Math.round(me.hp), weapon: String(m.weapon || "").slice(0, 20),
+        hp: Math.round(me.hp), knocked: !!me.knocked,
+        bleed: Math.max(0, Math.round(me.bleed || 0)),
+        weapon: String(m.weapon || "").slice(0, 20),
         stance: String(m.stance || "stand").slice(0, 10),
-        alive: me.alive, veh: !!m.veh, swim: !!m.swim
+        alive: me.alive, veh: !!m.veh, swim: !!m.swim,
+        drop: String(m.drop || "").slice(0, 8)
       }, conn.playerId);
       break;
     }
     case "shoot": {
-      if (!room || !me || !me.alive || !rateOk(conn, "shoot", 25)) break;
+      if (!room || !me || !me.alive || me.knocked ||
+          !rateOk(conn, "shoot", 25)) break;
       broadcastRoom(room, {
         t: "peer_shoot", id: conn.playerId,
-        x: num(m.x, -4000, 4000), y: num(m.y, -50, 600), z: num(m.z, -4000, 4000),
+        x: num(m.x, -4000, 4000), y: num(m.y, -50, 600),
+        z: num(m.z, -4000, 4000),
         dx: num(m.dx, -1, 1), dy: num(m.dy, -1, 1), dz: num(m.dz, -1, 1),
         weapon: String(m.weapon || "").slice(0, 20)
       }, conn.playerId);
       break;
     }
     case "hit": {
-      if (!room || !me || !me.alive || !rateOk(conn, "hit", 25)) break;
+      /* shooter reports a hit on a real player; SERVER applies it */
+      if (!room || !me || !me.alive || me.knocked ||
+          !rateOk(conn, "hit", 25)) break;
       const target = room.players.get(String(m.targetId || ""));
       if (!target || !target.alive || target.id === conn.playerId) break;
-      const dist = Math.hypot(me.x - target.x, me.z - target.z);
-      if (dist > 500) break; /* impossible shot */
-      const dmg = num(m.dmg, 1, 130);
-      target.lastHitBy = conn.playerId;
-      send(clients.get(target.id), {
-        t: "hit", fromId: conn.playerId, fromName: conn.name,
-        dmg, head: !!m.head, weapon: String(m.weapon || "").slice(0, 20),
-        x: me.x, z: me.z
-      });
-      send(conn, { t: "hit_ack", targetId: target.id, dmg });
+      if (me.hasPos && target.hasPos) {
+        const dist = Math.hypot(me.x - target.x, me.z - target.z);
+        if (dist > 600) break; /* impossible shot */
+      }
+      applyDamage(room, target, num(m.dmg, 1, 130), me, "shot",
+        String(m.weapon || "").slice(0, 20), !!m.head,
+        { x: me.x, z: me.z });
+      break;
+    }
+    case "self_damage": {
+      /* bots / zone / fall / own grenade on the victim's phone;
+         SERVER applies it so every phone agrees */
+      if (!room || !me || !me.alive || !rateOk(conn, "selfdmg", 30)) break;
+      const cause = String(m.cause || "shot").slice(0, 16);
+      me.lastAttackerName = String(m.attacker || cause).slice(0, 24);
+      const recentKiller = me.lastHitBy &&
+        now() - me.lastHitAt < 10000 &&
+        ["shot", "melee", "grenade"].includes(cause)
+        ? room.players.get(me.lastHitBy) : null;
+      applyDamage(room, me, num(m.dmg, 0, 200), recentKiller, cause,
+        String(m.weapon || "").slice(0, 20), false,
+        (m.x != null && m.z != null)
+          ? { x: num(m.x, -4000, 4000), z: num(m.z, -4000, 4000) }
+          : null);
+      break;
+    }
+    case "revive": {
+      if (!room || !me || !me.alive || me.knocked) break;
+      const target = room.players.get(String(m.targetId || ""));
+      if (!target || !target.alive || !target.knocked) break;
+      if (me.hasPos && target.hasPos &&
+          Math.hypot(me.x - target.x, me.z - target.z) > 90) break;
+      target.knocked = false; target.bleed = 0; target.hp = 45;
+      broadcastDamage(room, target, { revived: true,
+        fromId: conn.playerId, fromName: conn.name });
+      broadcastRoom(room, roomView(room));
+      break;
+    }
+    case "set_hp": {
+      /* heal / boost regen / bot-squad revive / TDM respawn */
+      if (!room || !me || !rateOk(conn, "sethp", 6)) break;
+      const hp = num(m.hp, 0, 100);
+      if (!me.alive) {
+        if (room.mode === "tdm" && m.reason === "respawn") {
+          me.alive = true; me.knocked = false; me.bleed = 0; me.hp = 100;
+          broadcastRoom(room, { t: "player_respawned",
+            id: me.id, name: me.name });
+          broadcastRoom(room, roomView(room));
+        }
+        break;
+      }
+      if (me.knocked && m.reason === "revive") {
+        me.knocked = false; me.bleed = 0; me.hp = Math.max(45, hp);
+        broadcastDamage(room, me, { revived: true, fromName: "" });
+        broadcastRoom(room, roomView(room));
+        break;
+      }
+      if (!me.knocked && hp > me.hp) {
+        me.hp = hp;
+        broadcastDamage(room, me, { healed: true });
+      }
       break;
     }
     case "died": {
+      /* v1-client compat: victim declares death */
       if (!room || !me || !me.alive) break;
       const killer = me.lastHitBy ? room.players.get(me.lastHitBy) : null;
       killPlayer(room, me, killer,
@@ -459,14 +952,16 @@ function handle(conn, m) {
       break;
     }
     case "zone": {
-      if (!room || room.hostId !== conn.playerId || !rateOk(conn, "zone", 4)) break;
+      if (!room || room.hostId !== conn.playerId ||
+          !rateOk(conn, "zone", 4)) break;
       const z = m.zone || {};
       broadcastRoom(room, {
         t: "zone", zone: {
           x: num(z.x, -4000, 4000), z: num(z.z, -4000, 4000),
           r: num(z.r, 0, 4000), tx: num(z.tx, -4000, 4000),
           tz: num(z.tz, -4000, 4000), tr: num(z.tr, 0, 4000),
-          phase: num(z.phase, 0, 30), mode: String(z.mode || "wait").slice(0, 10),
+          phase: num(z.phase, 0, 30),
+          mode: String(z.mode || "wait").slice(0, 10),
           t: num(z.t, 0, 600), dps: num(z.dps, 0, 50)
         }
       }, conn.playerId);
@@ -494,14 +989,14 @@ function handle(conn, m) {
         send(conn, { t: "error", msg: "Enter a valid friend UID" }); break;
       }
       if (!store.players[fid]) {
-        send(conn, { t: "error", msg: "No player " + fid + " on " + ROLE + " server yet — they must connect once first" });
+        send(conn, { t: "error",
+          msg: "No player " + fid + " yet — they must connect once first" });
         break;
       }
       store.friends[conn.playerId] = store.friends[conn.playerId] || [];
       if (store.friends[conn.playerId].includes(fid)) {
         send(conn, { t: "error", msg: "Already friends" }); break;
       }
-      /* reciprocal pending request = instant mutual accept */
       const theirs = store.requests[conn.playerId] || [];
       if (theirs.includes(fid)) {
         store.requests[conn.playerId] = theirs.filter((x) => x !== fid);
@@ -509,7 +1004,8 @@ function handle(conn, m) {
         store.friends[conn.playerId].push(fid);
         store.friends[fid].push(conn.playerId);
         saveStore(); pushFriends(conn.playerId); pushFriends(fid);
-        send(conn, { t: "notice", msg: "You and " + store.players[fid].name + " are now friends" });
+        send(conn, { t: "notice",
+          msg: "You and " + store.players[fid].name + " are now friends" });
         break;
       }
       store.requests[fid] = store.requests[fid] || [];
@@ -520,7 +1016,8 @@ function handle(conn, m) {
       send(clients.get(fid), {
         t: "friend_request", id: conn.playerId, name: conn.name
       });
-      send(conn, { t: "notice", msg: "Friend request sent to " + store.players[fid].name });
+      send(conn, { t: "notice",
+        msg: "Friend request sent to " + store.players[fid].name });
       break;
     }
     case "friend_accept": {
@@ -559,12 +1056,14 @@ function handle(conn, m) {
     }
     case "invite": {
       const fid = cleanId(m.friendId);
-      if (!room || !fid) { send(conn, { t: "error", msg: "Create or join a room first" }); break; }
+      if (!room || !fid) {
+        send(conn, { t: "error", msg: "Create a party first" }); break;
+      }
       const target = clients.get(fid);
       if (!target) { send(conn, { t: "error", msg: "Friend is offline" }); break; }
       send(target, {
         t: "invite", fromId: conn.playerId, fromName: conn.name,
-        code: room.code, map: room.map
+        code: room.code, map: room.map, mode: room.mode
       });
       send(conn, { t: "notice", msg: "Invite sent" });
       break;
@@ -578,10 +1077,12 @@ function onDisconnect(conn) {
   if (room) {
     const p = room.players.get(conn.playerId);
     if (p && room.started && p.alive) {
-      /* grace window: reconnect (same or failover server) to stay alive */
+      /* grace window: network drop / app restart rejoins the
+         same match with server hp/knocked intact */
       broadcastRoom(room, roomView(room));
       p.graceTimer = setTimeout(() => {
-        if (!clients.has(conn.playerId) && room.players.has(conn.playerId)) {
+        if (!clients.has(conn.playerId) &&
+            room.players.has(conn.playerId)) {
           killPlayer(room, p, null, "DISCONNECTED");
           room.players.delete(conn.playerId);
           if (room.players.size === 0) rooms.delete(room.code);
@@ -598,7 +1099,6 @@ function onDisconnect(conn) {
   }
   notifyFriendsOf(conn.playerId);
 }
-
 /* ---------- WebSocket (RFC 6455, server side) ---------- */
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 function encodeFrame(opcode, payload) {
@@ -702,7 +1202,9 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({
       ok: true, game: "last-zone", role: ROLE, version: VERSION,
-      rooms: rooms.size, playersOnline: clients.size,
+      caps: CAPS, rooms: rooms.size, playersOnline: clients.size,
+      accounts: Object.keys(store.accounts).length,
+      persistent: DATA_FILE.indexOf("/data") === 0,
       uptimeSec: Math.round((now() - startedAt) / 1000),
       serverTime: now()
     }));
@@ -715,9 +1217,10 @@ const server = http.createServer((req, res) => {
 <p>Status: <b style="color:#4ade80">ONLINE</b> · rooms ${rooms.size} ·
 players online ${clients.size} · version ${VERSION}</p>
 <p>Health check: <a style="color:#fbbf24" href="/health">/health</a></p>
-<p>In the game: ONLINE mode → paste this server's public
-<code>wss://</code> address as ${ROLE === "primary" ? "PRIMARY (your computer)" : "BACKUP (Rolo's computer)"}.
-The client connects to primary first and fails over to backup automatically.</p>
+<p>Accounts + cloud save + party play in Classic / Quick / Long Shot /
+TDM on every map. The game connects to this server automatically.</p>
+<p>Data file: <code>${DATA_FILE}</code> — on Railway attach a Volume
+at <code>/data</code> so accounts survive redeploys.</p>
 </body>`);
 });
 server.on("upgrade", (req, socket) => {
