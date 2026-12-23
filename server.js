@@ -42,8 +42,8 @@ const DATA_FILE = process.env.DATA_FILE ||
     : path.join(__dirname, "data-" + ROLE + ".json"));
 const MAX_ROOM = 4; /* one squad */
 const GRACE_MS = 120000; /* reconnect window mid-match (network drop) */
-const VERSION = "2.0.0";
-const CAPS = ["auth", "cloud", "authdmg", "party"];
+const VERSION = "2.1.0";
+const CAPS = ["auth", "cloud", "authdmg", "party", "voice"];
 const MODES = ["classic", "quick", "longshot", "tdm"];
 const MAPS = ["last", "desert", "snow", "small", "volcano"];
 const SESSION_MS = 180 * 24 * 3600 * 1000;
@@ -974,6 +974,37 @@ function handle(conn, m) {
           emote: String(m.emote || "").slice(0, 24)
         }, conn.playerId);
       break;
+    /* ----- voice chat signaling (WebRTC, squad only) -----
+       Audio is peer-to-peer between real squad members; the server
+       only relays offer/answer/ICE inside the same room. Nothing is
+       recorded or stored. Bots never appear here. */
+    case "voice_signal": {
+      if (!room || !me) break;
+      const kind = String(m.kind || "");
+      if (["join", "offer", "answer", "ice", "leave", "state"]
+          .indexOf(kind) < 0) break;
+      const target = room.players.get(String(m.to || ""));
+      if (!target || target.id === conn.playerId) break;
+      if (!rateOk(conn, "voice", 60)) break;
+      let data = m.data && typeof m.data === "object" ? m.data : {};
+      if (JSON.stringify(data).length > 16384) break;
+      send(clients.get(target.id), {
+        t: "voice_signal", from: conn.playerId,
+        fromName: conn.name, kind, data
+      });
+      break;
+    }
+    /* squad map pin: relayed to the rest of the room only */
+    case "map_pin": {
+      if (!room || !me || !rateOk(conn, "pin", 6)) break;
+      const pin = m.clear
+        ? { t: "map_pin", from: conn.playerId, fromName: conn.name,
+            clear: true }
+        : { t: "map_pin", from: conn.playerId, fromName: conn.name,
+            x: num(m.x, -4000, 4000), z: num(m.z, -4000, 4000) };
+      broadcastRoom(room, pin, conn.playerId);
+      break;
+    }
     case "chat": {
       if (!room || !rateOk(conn, "chat", 3)) break;
       const text = String(m.text || "").slice(0, 140).trim();
