@@ -434,7 +434,17 @@ function authRateOk(conn) {
 function cleanEmail(e){e=String(e||"").trim().toLowerCase();return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e)&&e.length<=120?e:null;}
 function findAccountByEmail(email){for(const k of Object.keys(store.accounts)){const a=store.accounts[k];if(a&&a.email===email)return a;}return null;}
 async function sendResetEmail(to,code){
-  const key=process.env.RESEND_API_KEY, from=process.env.MAIL_FROM;
+  const from=process.env.MAIL_FROM;
+  const bkey=process.env.BREVO_API_KEY;
+  if(bkey&&from){
+    const r=await fetch("https://api.brevo.com/v3/smtp/email",{method:"POST",
+      headers:{"api-key":bkey,"Content-Type":"application/json",accept:"application/json"},
+      body:JSON.stringify({sender:{name:"Last Zone",email:from},to:[{email:to}],
+        subject:"Last Zone password reset code",
+        textContent:"Your Last Zone verification code is "+code+". It expires in 10 minutes. If you did not ask for this, ignore this email."})});
+    return r.ok;
+  }
+  const key=process.env.RESEND_API_KEY;
   if(!key||!from) return false;
   const r=await fetch("https://api.resend.com/emails",{method:"POST",
     headers:{Authorization:"Bearer "+key,"Content-Type":"application/json"},
