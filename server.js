@@ -48,7 +48,7 @@ const DATA_FILE = process.env.DATA_FILE ||
     : path.join(__dirname, "data-" + ROLE + ".json"));
 const MAX_ROOM = 4; /* one squad */
 const GRACE_MS = 120000; /* reconnect window mid-match (network drop) */
-const VERSION = "2.3.0";
+const VERSION = "2.3.1";
 const CAPS = ["auth", "cloud", "authdmg", "party", "voice", "google", "reset", "admin"];
 const MODES = ["classic", "quick", "longshot", "tdm"];
 const MAPS = ["last", "desert", "snow", "small", "volcano"];
@@ -1780,9 +1780,16 @@ function adminPlayers() {
     online: players.filter((pl) => pl.online).length, players };
 }
 
+/* Google login polling handoff: Chrome completes sign-in, game polls.
+   In-memory only, 5-min expiry, token handed out exactly once. */
+const pendingAuth = new Map();
+function validAuthState(st){return typeof st==="string"&&/^[A-Za-z0-9_-]{16,64}$/.test(st);}
+function prunePendingAuth(){const t=now();for(const [k,v] of pendingAuth)if(!v||v.exp<=t)pendingAuth.delete(k);}
+
 const server = http.createServer((req, res) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
   if (req.method === "OPTIONS") { res.writeHead(204); res.end(); return; }
   let pathname = req.url, query = new URLSearchParams();
   try {
@@ -1850,6 +1857,37 @@ const server = http.createServer((req, res) => {
 <p>Last updated: 24 December 2026.</p></body>`);
     return;
   }
+  if (pathname === "/auth/complete" && req.method === "POST") {
+    let body = "", tooBig = false;
+    req.on("data", (c) => { body += c; if (body.length > 8192) { tooBig = true; req.destroy(); } });
+    req.on("end", () => {
+      if (tooBig) return;
+      let d = null;
+      try { d = JSON.parse(body || "{}"); } catch (e) {}
+      if (!d || !validAuthState(d.state) ||
+          typeof d.idToken !== "string" || d.idToken.length < 20 ||
+          d.idToken.length > 4096) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: "bad request" }));
+        return;
+      }
+      prunePendingAuth();
+      pendingAuth.set(d.state, { idToken: d.idToken, exp: now() + 5 * 60 * 1000 });
+      sendJson(res, { ok: true });
+    });
+    req.on("error", () => {});
+    return;
+  }
+  if (pathname === "/auth/poll") {
+    const st = query.get("state") || "";
+    if (!validAuthState(st)) { sendJson(res, { ok: false, pending: false }); return; }
+    const rec = pendingAuth.get(st);
+    if (!rec) { sendJson(res, { ok: false, pending: true }); return; }
+    pendingAuth.delete(st); /* one-time handout */
+    if (rec.exp <= now()) { sendJson(res, { ok: false, expired: true }); return; }
+    sendJson(res, { ok: true, idToken: rec.idToken });
+    return;
+  }
   if (pathname === "/auth/google") {
     const cid = process.env.GOOGLE_CLIENT_ID || "";
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
@@ -1867,6 +1905,12 @@ RETURN TO GAME</a></p>
 <script>
 function onCred(r){
   document.getElementById('msg').textContent='Signed in. Returning to game...';
+  try{
+    var st=new URLSearchParams(location.search).get('state');
+    if(st) fetch('/auth/complete',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({state:st,idToken:r.credential})}).catch(function(){});
+  }catch(e){}
   try{ localStorage.setItem('lastzone-google-token',r.credential); }catch(e){}
   if(window.opener){
     /* desktop popup: hand the token back to the game window */
