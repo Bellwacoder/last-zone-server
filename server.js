@@ -26,6 +26,8 @@
 
    Run:  PORT=8787 node server.js
    Health: GET /health -> {ok,version,rooms,playersOnline,...}
+   Admin (v2.2, read-only JSON, no secrets/PII):
+     GET /admin/stats /admin/players /admin/logs /admin/failures
    ============================================================ */
 "use strict";
 const http = require("http");
@@ -42,12 +44,63 @@ const DATA_FILE = process.env.DATA_FILE ||
     : path.join(__dirname, "data-" + ROLE + ".json"));
 const MAX_ROOM = 4; /* one squad */
 const GRACE_MS = 120000; /* reconnect window mid-match (network drop) */
-const VERSION = "2.1.0";
-const CAPS = ["auth", "cloud", "authdmg", "party", "voice", "google", "reset"];
+const VERSION = "2.2.0";
+const CAPS = ["auth", "cloud", "authdmg", "party", "voice", "google", "reset", "admin"];
 const MODES = ["classic", "quick", "longshot", "tdm"];
 const MAPS = ["last", "desert", "snow", "small", "volcano"];
 const SESSION_MS = 180 * 24 * 3600 * 1000;
 const MAX_SAVE_BYTES = 600 * 1024;
+
+/* ---------- admin: in-memory logs + failure counters (v2.2) ----------
+   Ring buffer of the last 200 events + counters since process start.
+   Nothing here is persisted: a restart resets logs and counters.
+   Privacy: log lines carry uid/username/room code only — never email
+   addresses, Google subs, codes, tokens or passwords. */
+const startedAt = Date.now();
+const adminLogs = []; /* {ts, level, msg}, oldest first, capped */
+const adminCounters = {
+  totalErrors: 0, authFailures: 0, emailFailures: 0, emailSent: 0,
+  disconnects: 0, authSuccess: 0, registrations: 0,
+  lastFailure: null, /* {ts, msg} */
+  startedAt
+};
+function adminLog(level, msg) {
+  msg = String(msg).slice(0, 300);
+  adminLogs.push({ ts: Date.now(), level, msg });
+  if (adminLogs.length > 200) adminLogs.shift();
+  const line = "[" + ROLE + "] " + msg;
+  if (level === "error") console.error(line);
+  else if (level === "warn") console.warn(line);
+  else console.log(line);
+}
+/* a failure: counts toward totalErrors + lastFailure (and an optional
+   specific counter). Auth/email failures are warn/error level here. */
+function noteFailure(level, msg, counter) {
+  adminCounters.totalErrors++;
+  if (counter) adminCounters[counter]++;
+  adminCounters.lastFailure = { ts: Date.now(), msg: String(msg).slice(0, 300) };
+  adminLog(level, msg);
+}
+function authFail(msg) { noteFailure("warn", "auth failure: " + msg, "authFailures"); }
+let lastHelloAt = null;
+function lastActivityAt() {
+  const lastLog = adminLogs.length ? adminLogs[adminLogs.length - 1].ts : null;
+  if (lastHelloAt && lastLog) return Math.max(lastHelloAt, lastLog);
+  return lastHelloAt || lastLog || null;
+}
+function authOk(kind, uid) {
+  adminCounters.authSuccess++;
+  if (kind === "register") adminCounters.registrations++;
+  adminLog("info", kind + " success uid " + uid);
+}
+process.on("uncaughtException", (e) => {
+  noteFailure("error", "uncaughtException: " + (e && e.stack || e));
+  try { flushStore(); } catch (e2) { /* already logged above */ }
+  /* keep running: the failure is logged + counted, not silent */
+});
+process.on("unhandledRejection", (e) => {
+  noteFailure("error", "unhandledRejection: " + (e && e.stack || e));
+});
 
 /* ---------- persistent store: players, friends, accounts ---------- */
 let store = { players: {}, friends: {}, requests: {}, aliases: {},
@@ -70,7 +123,7 @@ function saveStore() {
       fs.mkdirSync(path.dirname(DATA_FILE), { recursive: true });
       fs.writeFileSync(DATA_FILE + ".tmp", JSON.stringify(store));
       fs.renameSync(DATA_FILE + ".tmp", DATA_FILE);
-    } catch (e) { console.error("save failed", e.message); }
+    } catch (e) { noteFailure("error", "saveStore failed: " + e.message); }
   }, 400);
 }
 function flushStore() {
@@ -79,7 +132,7 @@ function flushStore() {
     fs.mkdirSync(path.dirname(DATA_FILE), { recursive: true });
     fs.writeFileSync(DATA_FILE + ".tmp", JSON.stringify(store));
     fs.renameSync(DATA_FILE + ".tmp", DATA_FILE);
-  } catch (e) { /* shutting down */ }
+  } catch (e) { noteFailure("error", "flushStore failed: " + e.message); }
 }
 process.on("SIGTERM", () => { flushStore(); process.exit(0); });
 process.on("SIGINT", () => { flushStore(); process.exit(0); });
@@ -87,7 +140,6 @@ process.on("SIGINT", () => { flushStore(); process.exit(0); });
 /* ---------- live state ---------- */
 const clients = new Map(); /* playerId -> conn (online only) */
 const rooms = new Map();   /* code -> room */
-const startedAt = Date.now();
 
 function now() { return Date.now(); }
 function sha256(s) {
@@ -270,8 +322,9 @@ function killPlayer(room, victim, killer, cause, weapon) {
     tdmScore: room.tdmScore
   });
   broadcastRoom(room, roomView(room));
-  console.log(`[${ROLE}] room ${room.code} ${victim.name} died ` +
-    `(${cause || "shot"} by ${killer ? killer.name : "—"})`);
+  adminLog("info", "room " + room.code + " " + victim.name + " died (" +
+    (cause || "shot") + " by " + (killer ? killer.name : "zone") +
+    ") alive " + roomAlive(room));
 }
 function applyDamage(room, victim, dmg, killer, cause, weapon, head, fromPos) {
   if (!room.started || !victim.alive) return;
@@ -305,7 +358,7 @@ function applyDamage(room, victim, dmg, killer, cause, weapon, head, fromPos) {
       broadcastDamage(room, victim, Object.assign({}, meta,
         { knockedNow: true }));
       broadcastRoom(room, roomView(room));
-      console.log(`[${ROLE}] room ${room.code} ${victim.name} KNOCKED`);
+      adminLog("info", "room " + room.code + " " + victim.name + " knocked");
       return;
     }
     victim.hp = 0;
@@ -342,7 +395,8 @@ function leaveRoom(conn, silent) {
       killPlayer(room, p, null, "LEFT");
     room.players.delete(conn.playerId);
   }
-  if (room.players.size === 0) { rooms.delete(room.code); return; }
+  if (room.players.size === 0) { rooms.delete(room.code);
+    adminLog("info", "room " + room.code + " ended (empty)"); return; }
   if (room.hostId === conn.playerId) {
     room.hostId = room.players.keys().next().value;
     broadcastRoom(room, {
@@ -455,41 +509,42 @@ async function sendResetEmail(to,code){
 async function handleForgot(conn,m){
   const id=String(m.identifier||"").trim().toLowerCase();
   const acc=store.accounts[id]||findAccountByEmail(cleanEmail(id)||"");
-  if(!acc||!acc.email){send(conn,{t:"auth_error",msg:"No account with that username/email, or no email saved for recovery"});return;}
+  if(!acc||!acc.email){authFail("forgot: no account or no recovery email");send(conn,{t:"auth_error",msg:"No account with that username/email, or no email saved for recovery"});return;}
   const dayKey=new Date(now()+5.5*3600*1000).toISOString().slice(0,10);
-  if(acc.resetDay===dayKey){send(conn,{t:"auth_error",msg:"Only 1 OTP per day. Try again tomorrow"});return;}
+  if(acc.resetDay===dayKey){authFail("forgot: daily OTP limit uid "+acc.uid);send(conn,{t:"auth_error",msg:"Only 1 OTP per day. Try again tomorrow"});return;}
   acc.resetDay=dayKey;
   const code=String(crypto.randomInt(100000,1000000));
   acc.resetHash=sha256(code); acc.resetExp=now()+10*60*1000; acc.resetTries=0; saveStore();
   const sent=await sendResetEmail(acc.email,code).catch(()=>false);
-  if(!sent){send(conn,{t:"auth_error",msg:"Email sending is not set up on the server yet"});return;}
+  if(!sent){noteFailure("error","reset email send failed uid "+acc.uid,"emailFailures");adminCounters.authFailures++;send(conn,{t:"auth_error",msg:"Email sending is not set up on the server yet"});return;}
+  adminCounters.emailSent++; adminLog("info","reset email sent uid "+acc.uid);
   send(conn,{t:"auth_forgot_sent",msg:"Verification code sent to your email"});
 }
 async function handleReset(conn,m){
   const id=String(m.identifier||"").trim().toLowerCase();
   const acc=store.accounts[id]||findAccountByEmail(cleanEmail(id)||"");
   const code=String(m.code||"").trim(), next=String(m.newPassword||"");
-  if(!acc||!acc.resetHash||acc.resetExp<now()){send(conn,{t:"auth_error",msg:"Code expired — ask for a new code"});return;}
+  if(!acc||!acc.resetHash||acc.resetExp<now()){authFail("reset: code expired or missing");send(conn,{t:"auth_error",msg:"Code expired — ask for a new code"});return;}
   acc.resetTries=(acc.resetTries||0)+1;
-  if(acc.resetTries>5){acc.resetHash=null;saveStore();send(conn,{t:"auth_error",msg:"Too many wrong codes — ask for a new code"});return;}
-  if(sha256(code)!==acc.resetHash){saveStore();send(conn,{t:"auth_error",msg:"Wrong verification code"});return;}
-  if(next.length<6||next.length>72){send(conn,{t:"auth_error",msg:"New password needs 6+ characters"});return;}
+  if(acc.resetTries>5){acc.resetHash=null;saveStore();authFail("reset: too many wrong codes uid "+acc.uid);send(conn,{t:"auth_error",msg:"Too many wrong codes — ask for a new code"});return;}
+  if(sha256(code)!==acc.resetHash){saveStore();authFail("reset: wrong code uid "+acc.uid);send(conn,{t:"auth_error",msg:"Wrong verification code"});return;}
+  if(next.length<6||next.length>72){authFail("reset: bad new password length uid "+acc.uid);send(conn,{t:"auth_error",msg:"New password needs 6+ characters"});return;}
   acc.salt=crypto.randomBytes(16).toString("hex");
   acc.pass=await hashPassword(next,acc.salt);
   acc.resetHash=null; acc.sessions={};
-  const session=makeSession(acc); conn.account=acc.username.toLowerCase(); saveStore();
+  const session=makeSession(acc); conn.account=acc.username.toLowerCase(); saveStore(); authOk("reset_password",acc.uid);
   send(conn,{t:"auth_ok",action:"reset_password",username:acc.username,uid:acc.uid,session,cloud:cloudInfo(acc)});
 }
 async function handleGoogle(conn,m){
   const clientId=process.env.GOOGLE_CLIENT_ID;
-  if(!clientId){send(conn,{t:"auth_error",msg:"Google login setup pending on server"});return;}
+  if(!clientId){authFail("google: not configured on server");send(conn,{t:"auth_error",msg:"Google login setup pending on server"});return;}
   const idToken=String(m.idToken||"");
-  if(!idToken){send(conn,{t:"auth_error",msg:"Google sign-in failed"});return;}
+  if(!idToken){authFail("google: missing id token");send(conn,{t:"auth_error",msg:"Google sign-in failed"});return;}
   let info;
   try{const r=await fetch("https://oauth2.googleapis.com/tokeninfo?id_token="+encodeURIComponent(idToken));info=await r.json();}catch(e){info=null;}
-  if(!info||info.aud!==clientId||!info.sub){send(conn,{t:"auth_error",msg:"Google sign-in could not be verified"});return;}
+  if(!info||info.aud!==clientId||!info.sub){authFail("google: token verification failed");send(conn,{t:"auth_error",msg:"Google sign-in could not be verified"});return;}
   const email=cleanEmail(info.email);
-  let acc=null;
+  let acc=null, googleNew=false;
   for(const k of Object.keys(store.accounts)){const a=store.accounts[k];if(a&&(a.googleSub===info.sub||(email&&a.email===email))){acc=a;break;}}
   if(!acc){
     let base=(email?email.split("@")[0]:"player").replace(/[^A-Za-z0-9_]/g,"").slice(0,12)||"player";
@@ -502,18 +557,22 @@ async function handleGoogle(conn,m){
     store.accounts[username.toLowerCase()]=acc; store.uidAccount[uid]=username.toLowerCase();
     claimName(username,uid);
     if(!store.players[uid])store.players[uid]={name:acc.name,seen:now()};
+    googleNew=true;
   } else { acc.googleSub=info.sub; if(email&&!acc.email)acc.email=email; }
   const session=makeSession(acc); conn.account=acc.username.toLowerCase(); saveStore();
+  if(googleNew)adminCounters.registrations++; authOk("google",acc.uid);
   send(conn,{t:"auth_ok",action:"google",username:acc.username,uid:acc.uid,session,cloud:cloudInfo(acc)});
 }
 async function handleAuth(conn, m) {
   if (!authRateOk(conn)) {
+    authFail("rate limit");
     send(conn, { t: "auth_error", msg: "Too many tries — wait a minute" });
     return;
   }
   const username = cleanUsername(m.username);
   const password = String(m.password || "");
   if (!username || password.length < 6 || password.length > 72) {
+    authFail("invalid username/password format");
     send(conn, { t: "auth_error",
       msg: "Username 3-16 letters/numbers, password 6+ characters" });
     return;
@@ -521,6 +580,7 @@ async function handleAuth(conn, m) {
   const key = username.toLowerCase();
   if (m.t === "auth_register") {
     if (store.accounts[key]) {
+      authFail("register: username taken");
       send(conn, { t: "auth_error",
         msg: "Username taken — login instead" });
       return;
@@ -553,7 +613,7 @@ async function handleAuth(conn, m) {
     const session = makeSession(acc);
     conn.account = key;
     saveStore();
-    console.log(`[${ROLE}] account registered ${username} uid ${uid}`);
+    authOk("register", uid);
     send(conn, { t: "auth_ok", action: "register", username,
       uid, session, cloud: cloudInfo(acc) });
     return;
@@ -566,6 +626,7 @@ async function handleAuth(conn, m) {
     const okPass = acc && crypto.timingSafeEqual(
       Buffer.from(hash, "hex"), Buffer.from(acc.pass, "hex"));
     if (!okPass) {
+      authFail("login: wrong username or password");
       send(conn, { t: "auth_error",
         msg: "Wrong username or password" });
       return;
@@ -581,7 +642,7 @@ async function handleAuth(conn, m) {
     const session = makeSession(acc);
     conn.account = key;
     saveStore();
-    console.log(`[${ROLE}] account login ${acc.username} uid ${acc.uid}`);
+    authOk("login", acc.uid);
     send(conn, { t: "auth_ok", action: "login",
       username: acc.username, uid: acc.uid, session,
       cloud: cloudInfo(acc) });
@@ -591,15 +652,18 @@ async function handleAuth(conn, m) {
     const acc = conn.account ? store.accounts[conn.account] : null;
     const next = String(m.newPassword || "");
     if (!acc) {
+      authFail("change_password: not logged in");
       send(conn, { t: "auth_error", msg: "Login first" }); return;
     }
     const hash = await hashPassword(password, acc.salt);
     if (!crypto.timingSafeEqual(Buffer.from(hash, "hex"),
         Buffer.from(acc.pass, "hex"))) {
+      authFail("change_password: current password wrong uid " + acc.uid);
       send(conn, { t: "auth_error", msg: "Current password is wrong" });
       return;
     }
     if (next.length < 6 || next.length > 72) {
+      authFail("change_password: bad new password length uid " + acc.uid);
       send(conn, { t: "auth_error",
         msg: "New password needs 6+ characters" });
       return;
@@ -609,6 +673,7 @@ async function handleAuth(conn, m) {
     acc.sessions = {}; /* other devices must login again */
     const session = makeSession(acc);
     saveStore();
+    authOk("change_password", acc.uid);
     send(conn, { t: "auth_ok", action: "change_password",
       username: acc.username, uid: acc.uid, session,
       cloud: cloudInfo(acc) });
@@ -632,15 +697,16 @@ function num(v, lo, hi) {
 function handle(conn, m) {
   if (!m || typeof m.t !== "string") return;
   if (m.t === "auth_forgot" || m.t === "auth_reset" || m.t === "auth_google") {
-    if (!authRateOk(conn)) { send(conn,{t:"auth_error",msg:"Too many tries — wait a minute"}); return; }
+    if (!authRateOk(conn)) { authFail("rate limit ("+m.t+")"); send(conn,{t:"auth_error",msg:"Too many tries — wait a minute"}); return; }
     const fn = m.t==="auth_forgot"?handleForgot:m.t==="auth_reset"?handleReset:handleGoogle;
-    fn(conn,m).catch((e)=>{console.error("auth error",e);send(conn,{t:"auth_error",msg:"Server error — try again"});});
+    fn(conn,m).catch((e)=>{noteFailure("error","auth handler error ("+m.t+"): "+(e&&e.message||e));send(conn,{t:"auth_error",msg:"Server error — try again"});});
     return;
   }
   if (m.t === "auth_register" || m.t === "auth_login" ||
       m.t === "auth_change_password") {
     handleAuth(conn, m).catch((e) => {
-      console.error("auth error", e);
+      noteFailure("error", "auth handler error (" + m.t + "): " +
+        (e && e.message || e));
       send(conn, { t: "auth_error", msg: "Server error — try again" });
     });
     return;
@@ -648,6 +714,7 @@ function handle(conn, m) {
   if (m.t === "hello") {
     const id = cleanUid(m.playerId);
     if (!id) {
+      authFail("hello: invalid UID");
       send(conn, { t: "error", code: "auth",
         msg: "AUTH FAILED: Friend ID must be your numeric UID" });
       conn.close();
@@ -657,6 +724,7 @@ function handle(conn, m) {
     const tokenHash = token.length >= 24 ? sha256(token) : null;
     const sessionAcc = accountForSession(id, m.session);
     if (!tokenHash && !sessionAcc) {
+      authFail("hello: private token required uid " + id);
       send(conn, { t: "error", code: "auth",
         msg: "AUTH FAILED: private token required" });
       conn.close();
@@ -665,6 +733,7 @@ function handle(conn, m) {
     const known = store.players[id];
     if (known && known.tokenHash && tokenHash &&
         known.tokenHash !== tokenHash && !sessionAcc) {
+      authFail("hello: UID belongs to another device uid " + id);
       send(conn, { t: "error", code: "auth",
         msg: "AUTH FAILED: this UID belongs to another device — " +
           "login with your account to use it here" });
@@ -675,6 +744,7 @@ function handle(conn, m) {
     const legacyKnown = legacyId ? store.players[legacyId] : null;
     if (legacyKnown && legacyKnown.tokenHash && tokenHash &&
         legacyKnown.tokenHash !== tokenHash) {
+      authFail("hello: legacy ID belongs to another device uid " + id);
       send(conn, { t: "error", code: "auth",
         msg: "AUTH FAILED: legacy ID belongs to another device" });
       conn.close();
@@ -695,6 +765,10 @@ function handle(conn, m) {
              store.accounts[conn.account].uid !== id)
       conn.account = null;
     clients.set(id, conn);
+    lastHelloAt = now();
+    adminLog("info", "player online " + conn.name + " uid " + id +
+      (accForName ? " (account)" : " (guest)") +
+      " online now " + clients.size);
     store.players[id] = {
       name: conn.name, seen: now(),
       tokenHash: tokenHash || (known && known.tokenHash) || null
@@ -725,7 +799,7 @@ function handle(conn, m) {
           startAt: now(), tdmScore: { blue: 0, red: 0 }
         };
         rooms.set(code, room);
-        console.log(`[${ROLE}] room ${code} recreated by rejoin (${conn.name})`);
+        adminLog("info", "room " + code + " recreated by rejoin uid " + id);
       }
       const p = joinRoom(conn, room);
       if (room.started) {
@@ -777,7 +851,8 @@ function handle(conn, m) {
     /* ----- cloud save ----- */
     case "cloud_pull": {
       const acc = conn.account ? store.accounts[conn.account] : null;
-      if (!acc) { send(conn, { t: "cloud_error",
+      if (!acc) { adminLog("warn", "cloud_pull without login uid " +
+        conn.playerId); send(conn, { t: "cloud_error",
         msg: "Login to use cloud save" }); break; }
       if (!acc.save) { send(conn, { t: "cloud_empty",
         cloud: cloudInfo(acc) }); break; }
@@ -787,16 +862,20 @@ function handle(conn, m) {
     }
     case "cloud_push": {
       const acc = conn.account ? store.accounts[conn.account] : null;
-      if (!acc) { send(conn, { t: "cloud_error",
+      if (!acc) { adminLog("warn", "cloud_push without login uid " +
+        conn.playerId); send(conn, { t: "cloud_error",
         msg: "Login to use cloud save" }); break; }
       if (!rateOk(conn, "cloud", 2)) break;
       const blob = m.blob;
       if (!blob || typeof blob !== "object" || Array.isArray(blob)) {
+        adminLog("warn", "cloud_push bad save data uid " + conn.playerId);
         send(conn, { t: "cloud_error", msg: "Bad save data" }); break;
       }
       let size = 0;
       try { size = JSON.stringify(blob).length; } catch (e) { size = 0; }
       if (!size || size > MAX_SAVE_BYTES) {
+        adminLog("warn", "cloud_push save too large (" + size +
+          " bytes) uid " + conn.playerId);
         send(conn, { t: "cloud_error", msg: "Save too large" }); break;
       }
       const updatedAt = num(m.updatedAt, 0, now() + 86400000) || now();
@@ -837,8 +916,8 @@ function handle(conn, m) {
       };
       rooms.set(r.code, r);
       joinRoom(conn, r);
-      console.log(`[${ROLE}] room ${r.code} created by ${conn.name} ` +
-        `(${r.mode} on ${r.map})`);
+      adminLog("info", "room " + r.code + " created uid " +
+        conn.playerId + " (" + r.mode + " on " + r.map + ")");
       break;
     }
     case "join_room": {
@@ -855,10 +934,14 @@ function handle(conn, m) {
         break;
       }
       const p = joinRoom(conn, r);
+      adminLog("info", "player " + conn.name + " uid " + conn.playerId +
+        " joined room " + r.code + " (" + r.players.size + " in party)");
       if (r.started) send(conn, matchResumedMsg(r, p));
       break;
     }
     case "leave_room":
+      adminLog("info", "player " + conn.name + " uid " + conn.playerId +
+        " left room " + (room ? room.code : "-"));
       leaveRoom(conn, false);
       send(conn, { t: "left_room" });
       notifyFriendsOf(conn.playerId);
@@ -872,6 +955,8 @@ function handle(conn, m) {
         const allBack = [...room.players.values()].every(
           (p) => p.lobby || !clients.has(p.id));
         if (allBack) {
+          adminLog("info", "room " + room.code +
+            " match ended (all back in lobby)");
           room.started = false;
           room.players.forEach((p) => {
             p.alive = true; p.hp = 100; p.knocked = false;
@@ -922,8 +1007,8 @@ function handle(conn, m) {
       });
       broadcastRoom(room, roomView(room));
       notifyFriendsOf(conn.playerId);
-      console.log(`[${ROLE}] room ${room.code} ${room.mode} started, ` +
-        `${list.length} players, map ${room.map}`);
+      adminLog("info", "room " + room.code + " " + room.mode +
+        " started, " + list.length + " players, map " + room.map);
       break;
     }
     case "state": {
@@ -1127,6 +1212,8 @@ function handle(conn, m) {
         store.requests[fid].push(conn.playerId);
       saveStore();
       pushFriends(fid);
+      adminLog("info", "friend request uid " + conn.playerId +
+        " -> uid " + fid);
       send(clients.get(fid), {
         t: "friend_request", id: conn.playerId, name: conn.name
       });
@@ -1146,6 +1233,8 @@ function handle(conn, m) {
       if (!store.friends[fid].includes(conn.playerId))
         store.friends[fid].push(conn.playerId);
       saveStore(); pushFriends(conn.playerId); pushFriends(fid);
+      adminLog("info", "friend accepted uid " + conn.playerId +
+        " <-> uid " + fid);
       send(clients.get(fid), {
         t: "notice", msg: conn.name + " accepted your friend request"
       });
@@ -1175,6 +1264,8 @@ function handle(conn, m) {
       }
       const target = clients.get(fid);
       if (!target) { send(conn, { t: "error", msg: "Friend is offline" }); break; }
+      adminLog("info", "party invite uid " + conn.playerId +
+        " -> uid " + fid + " room " + room.code);
       send(target, {
         t: "invite", fromId: conn.playerId, fromName: conn.name,
         code: room.code, map: room.map, mode: room.mode
@@ -1186,6 +1277,9 @@ function handle(conn, m) {
 }
 function onDisconnect(conn) {
   if (!conn.playerId || conn.replaced) return;
+  adminCounters.disconnects++;
+  adminLog("info", "disconnect uid " + conn.playerId +
+    (conn.room ? " room " + conn.room.code : ""));
   if (clients.get(conn.playerId) === conn) clients.delete(conn.playerId);
   const room = conn.room;
   if (room) {
@@ -1199,7 +1293,8 @@ function onDisconnect(conn) {
             room.players.has(conn.playerId)) {
           killPlayer(room, p, null, "DISCONNECTED");
           room.players.delete(conn.playerId);
-          if (room.players.size === 0) rooms.delete(room.code);
+          if (room.players.size === 0) { rooms.delete(room.code);
+            adminLog("info", "room " + room.code + " ended (empty)"); }
           else {
             if (room.hostId === conn.playerId)
               room.hostId = room.players.keys().next().value;
@@ -1301,18 +1396,200 @@ class Conn {
         let msg = null;
         try { msg = JSON.parse(text); } catch (e) { continue; }
         try { handle(this, msg); }
-        catch (e) { console.error("handle error", e); }
+        catch (e) { noteFailure("error", "handle error (" +
+          (msg && msg.t) + "): " + (e && e.message || e)); }
       }
     }
   }
 }
 
 /* ---------- HTTP: health + status page ---------- */
+/* ---------- admin endpoints (v2.2, read-only) ----------
+   No password hash/salt, email, googleSub, sessions, reset hash or
+   device token hash is ever included. Stats are extracted from the
+   cloud-save blob only when present (null when absent, never faked).
+   Real save shape: acc.save = {v, save:{coins, sCoins, playerXp,
+   stats:{matches,wins,kills,...}, ...}, layout, view}; level uses
+   the game's own formula min(100, floor(sqrt(playerXp/100))+1). */
+function sendJson(res, obj) {
+  res.writeHead(200, { "Content-Type": "application/json" });
+  res.end(JSON.stringify(obj));
+}
+function numOrNull(v) {
+  return (typeof v === "number" && Number.isFinite(v)) ? v : null;
+}
+function pickNum() {
+  for (let i = 0; i < arguments.length; i++) {
+    const n = numOrNull(arguments[i]);
+    if (n !== null) return n;
+  }
+  return null;
+}
+function saveStats(acc) {
+  const out = { level: null, xp: null, wins: null, kills: null,
+    matches: null, coins: null, sCoins: null };
+  const blob = acc && acc.save;
+  if (!blob || typeof blob !== "object") return out;
+  const inner = (blob.save && typeof blob.save === "object")
+    ? blob.save : blob;
+  const stats = (inner.stats && typeof inner.stats === "object")
+    ? inner.stats
+    : ((blob.stats && typeof blob.stats === "object") ? blob.stats : {});
+  const profile = (inner.profile && typeof inner.profile === "object")
+    ? inner.profile
+    : ((blob.profile && typeof blob.profile === "object")
+      ? blob.profile : {});
+  out.xp = pickNum(inner.playerXp, inner.xp, profile.xp, blob.xp,
+    stats.xp);
+  out.level = pickNum(inner.level, profile.level, blob.level);
+  if (out.level === null && out.xp !== null)
+    out.level = Math.min(100, Math.floor(Math.sqrt(out.xp / 100)) + 1);
+  out.wins = pickNum(stats.wins, inner.wins, profile.wins);
+  out.kills = pickNum(stats.kills, inner.kills, profile.kills);
+  out.matches = pickNum(stats.matches, inner.matches);
+  out.coins = pickNum(inner.coins, blob.coins);
+  out.sCoins = pickNum(inner.sCoins, inner.scoins, blob.sCoins,
+    blob.scoins);
+  return out;
+}
+function failuresView() {
+  return {
+    totalErrors: adminCounters.totalErrors,
+    authFailures: adminCounters.authFailures,
+    emailFailures: adminCounters.emailFailures,
+    emailSent: adminCounters.emailSent,
+    disconnects: adminCounters.disconnects,
+    authSuccess: adminCounters.authSuccess,
+    registrations: adminCounters.registrations,
+    lastFailure: adminCounters.lastFailure,
+    startedAt
+  };
+}
+function adminStats() {
+  const accs = Object.values(store.accounts);
+  let playersInMatch = 0;
+  clients.forEach((c) => { if (c.room && c.room.started) playersInMatch++; });
+  return {
+    ok: true, game: "last-zone", role: ROLE, version: VERSION,
+    caps: CAPS,
+    uptimeSec: Math.round((now() - startedAt) / 1000),
+    startedAt, serverTime: now(),
+    playersOnline: clients.size,
+    playersInMatch,
+    lastActivityAt: lastActivityAt(),
+    lastHelloAt,
+    rooms: rooms.size,
+    roomList: [...rooms.values()].map((room) => ({
+      code: room.code, mode: room.mode, map: room.map,
+      started: !!room.started, players: room.players.size,
+      alive: roomAlive(room), host: room.hostId,
+      hostName: (store.accounts[store.uidAccount[room.hostId]] || {})
+        .username || (store.players[room.hostId] || {}).name || null
+    })),
+    registeredAccounts: accs.length,
+    totalPlayersEver: Object.keys(store.players).length,
+    totalPlayersEverNote: "device/guest UIDs that have ever connected " +
+      "(includes registered accounts' UIDs); not an install count",
+    googleLinked: accs.filter((a) => a && a.googleSub).length,
+    cloudSaves: accs.filter((a) => a && a.save).length,
+    persistent: DATA_FILE.indexOf("/data") === 0,
+    memory: process.memoryUsage(),
+    node: process.version,
+    failures: failuresView(),
+    lastError: adminCounters.lastFailure
+  };
+}
+function adminPlayers() {
+  const byUid = new Map();
+  for (const key of Object.keys(store.accounts)) {
+    const acc = store.accounts[key];
+    if (!acc || !acc.uid) continue;
+    const conn = clients.get(acc.uid);
+    byUid.set(acc.uid, Object.assign({
+      username: acc.username, uid: acc.uid, registered: true,
+      googleLinked: !!acc.googleSub,
+      online: !!conn,
+      inMatch: !!(conn && conn.room && conn.room.started),
+      room: conn && conn.room ? conn.room.code : null,
+      roomCode: conn && conn.room ? conn.room.code : null,
+      roomMode: conn && conn.room ? conn.room.mode : null,
+      roomMap: conn && conn.room ? conn.room.map : null,
+      roomStarted: !!(conn && conn.room && conn.room.started),
+      lastSeen: (store.players[acc.uid] || {}).seen || null,
+      createdAt: acc.created || null,
+      hasCloudSave: !!acc.save,
+      saveRev: acc.saveRev || 0, saveAt: acc.saveAt || null
+    }, saveStats(acc)));
+  }
+  for (const uid of Object.keys(store.players)) {
+    if (byUid.has(uid)) continue;
+    const conn = clients.get(uid);
+    byUid.set(uid, {
+      username: store.players[uid].name || uid, uid,
+      registered: false, googleLinked: false,
+      online: !!conn,
+      inMatch: !!(conn && conn.room && conn.room.started),
+      room: conn && conn.room ? conn.room.code : null,
+      roomCode: conn && conn.room ? conn.room.code : null,
+      roomMode: conn && conn.room ? conn.room.mode : null,
+      roomMap: conn && conn.room ? conn.room.map : null,
+      roomStarted: !!(conn && conn.room && conn.room.started),
+      lastSeen: store.players[uid].seen || null,
+      createdAt: null, hasCloudSave: false, saveRev: 0, saveAt: null,
+      level: null, xp: null, wins: null, kills: null, matches: null,
+      coins: null, sCoins: null
+    });
+  }
+  const players = [...byUid.values()].sort((a, b) => {
+    if (a.online !== b.online) return a.online ? -1 : 1;
+    const la = a.level, lb = b.level;
+    if (la !== lb) {
+      if (la === null) return 1;
+      if (lb === null) return -1;
+      return lb - la;
+    }
+    return String(a.username).localeCompare(String(b.username));
+  });
+  return { ok: true, total: players.length,
+    online: players.filter((pl) => pl.online).length, players };
+}
+
 const server = http.createServer((req, res) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
   if (req.method === "OPTIONS") { res.writeHead(204); res.end(); return; }
-  if (req.url === "/version") {
+  let pathname = req.url, query = new URLSearchParams();
+  try {
+    const u = new URL(req.url, "http://localhost");
+    pathname = u.pathname; query = u.searchParams;
+  } catch (e) { /* keep raw req.url */ }
+  if (pathname === "/admin/stats") { sendJson(res, adminStats()); return; }
+  if (pathname === "/admin/players") {
+    sendJson(res, adminPlayers()); return;
+  }
+  if (pathname === "/admin/logs") {
+    /* newest first; ?level=info|warn|error, ?limit=1..200 (default 100) */
+    const level = query.get("level");
+    let limit = parseInt(query.get("limit") || "100", 10);
+    if (!Number.isFinite(limit)) limit = 100;
+    limit = Math.max(1, Math.min(200, limit));
+    let logs = adminLogs.slice().reverse();
+    if (level === "info" || level === "warn" || level === "error")
+      logs = logs.filter((l) => l.level === level);
+    logs = logs.slice(0, limit);
+    sendJson(res, { ok: true, count: logs.length, logs });
+    return;
+  }
+  if (pathname === "/admin/failures") {
+    sendJson(res, Object.assign({ ok: true }, failuresView(), {
+      uptimeSec: Math.round((now() - startedAt) / 1000),
+      restarts: null,
+      note: "counters and logs are in-memory since process start; " +
+        "restarts are not tracked across processes"
+    }));
+    return;
+  }
+  if (pathname === "/version") {
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({
       ok: true, game: "last-zone",
@@ -1323,7 +1600,7 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  if (req.url === "/privacy") {
+  if (pathname === "/privacy") {
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
     res.end(`<!doctype html><title>Last Zone Privacy Policy</title>
 <body style="font-family:system-ui;background:#101613;color:#e8f0e4;padding:32px;max-width:720px;margin:auto;line-height:1.6">
@@ -1334,7 +1611,7 @@ const server = http.createServer((req, res) => {
 <p>Last updated: 24 December 2026.</p></body>`);
     return;
   }
-  if (req.url === "/auth/google") {
+  if (pathname === "/auth/google") {
     const cid = process.env.GOOGLE_CLIENT_ID || "";
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
     res.end(`<!doctype html><title>Last Zone — Google Sign-In</title>
@@ -1355,7 +1632,7 @@ function onCred(r){
 </script></body>`);
     return;
   }
-  if (req.url === "/health") {
+  if (pathname === "/health") {
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({
       ok: true, game: "last-zone", role: ROLE, version: VERSION,
@@ -1402,5 +1679,9 @@ setInterval(() => {
   });
 }, 25000);
 server.listen(PORT, HOST, () => {
+  adminLog("info", "server started v" + VERSION + " role " + ROLE +
+    " port " + PORT + " persistent " + (DATA_FILE.indexOf("/data") === 0) +
+    " accounts " + Object.keys(store.accounts).length +
+    " playersEver " + Object.keys(store.players).length);
   console.log(`LAST ZONE ${ROLE} server on ws://${HOST}:${PORT}  health http://${HOST}:${PORT}/health`);
 });
