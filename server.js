@@ -26,8 +26,12 @@
 
    Run:  PORT=8787 node server.js
    Health: GET /health -> {ok,version,rooms,playersOnline,...}
-   Admin (v2.2, read-only JSON, no secrets/PII):
-     GET /admin/stats /admin/players /admin/logs /admin/failures
+   Admin (read-only JSON, no secrets/PII):
+     GET /admin/stats /admin/players /admin/player?uid= /admin/logs
+     /admin/failures. v2.3: per-player history (last 100 events,
+     persisted), lastLoginAt/loginCount, inventory extracted from
+     the cloud save; players sorted online-first, then most recent
+     activity, so new logins surface at the top.
    ============================================================ */
 "use strict";
 const http = require("http");
@@ -44,7 +48,7 @@ const DATA_FILE = process.env.DATA_FILE ||
     : path.join(__dirname, "data-" + ROLE + ".json"));
 const MAX_ROOM = 4; /* one squad */
 const GRACE_MS = 120000; /* reconnect window mid-match (network drop) */
-const VERSION = "2.2.1";
+const VERSION = "2.3.0";
 const CAPS = ["auth", "cloud", "authdmg", "party", "voice", "google", "reset", "admin"];
 const MODES = ["classic", "quick", "longshot", "tdm"];
 const MAPS = ["last", "desert", "snow", "small", "volcano"];
@@ -171,6 +175,38 @@ function claimName(name, uid) {
     if (store.names[k] === uid && k !== name.toLowerCase())
       delete store.names[k];
   store.names[name.toLowerCase()] = uid;
+}
+/* ---------- per-player history (v2.3, persisted in store) ----------
+   Events: account_created, login, logout, cloud_sync (throttled),
+   match_started, match_finished, name_changed, password_changed,
+   first_seen. Stored on the account (acc.history) or, for guests,
+   on store.players[uid].history. Capped at the last 100 events.
+   Detail strings carry mode/map/room/method only — never email,
+   tokens, codes or passwords. */
+const HISTORY_CAP = 100;
+function recordHistory(target, type, detail) {
+  if (!target || typeof target !== "object") return;
+  if (!Array.isArray(target.history)) target.history = [];
+  target.history.push({ ts: now(), type: String(type).slice(0, 32),
+    detail: String(detail || "").slice(0, 160) });
+  if (target.history.length > HISTORY_CAP)
+    target.history = target.history.slice(-HISTORY_CAP);
+  saveStore();
+}
+function historyTarget(uid) {
+  const user = store.uidAccount[uid];
+  if (user && store.accounts[user]) return store.accounts[user];
+  return store.players[uid] || null;
+}
+function recordHistoryUid(uid, type, detail) {
+  recordHistory(historyTarget(uid), type, detail);
+}
+/* every successful auth (register / password / google / reset) */
+function noteLogin(acc, method) {
+  if (!acc) return;
+  acc.lastLoginAt = now();
+  acc.loginCount = (acc.loginCount || 0) + 1;
+  recordHistory(acc, "login", method);
 }
 function cleanUid(id) {
   id = String(id || "").replace(/[\s-]/g, "");
@@ -322,6 +358,20 @@ function killPlayer(room, victim, killer, cause, weapon) {
     tdmScore: room.tdmScore
   });
   broadcastRoom(room, roomView(room));
+  if (room.started && room.mode !== "tdm") {
+    const aliveLeft = roomAlive(room);
+    recordHistoryUid(victim.id, "match_finished",
+      room.mode + " " + room.map + " room " + room.code +
+      " placement~" + (aliveLeft + 1) + " kills " + (victim.kills || 0) +
+      " cause " + (cause || "shot"));
+    if (aliveLeft === 1) {
+      room.players.forEach((p) => {
+        if (p.alive) recordHistoryUid(p.id, "match_finished",
+          room.mode + " " + room.map + " room " + room.code +
+          " winner kills " + (p.kills || 0));
+      });
+    }
+  }
   adminLog("info", "room " + room.code + " " + victim.name + " died (" +
     (cause || "shot") + " by " + (killer ? killer.name : "zone") +
     ") alive " + roomAlive(room));
@@ -532,7 +582,7 @@ async function handleReset(conn,m){
   acc.salt=crypto.randomBytes(16).toString("hex");
   acc.pass=await hashPassword(next,acc.salt);
   acc.resetHash=null; acc.sessions={};
-  const session=makeSession(acc); conn.account=acc.username.toLowerCase(); saveStore(); authOk("reset_password",acc.uid);
+  const session=makeSession(acc); conn.account=acc.username.toLowerCase(); noteLogin(acc,"password_reset"); saveStore(); authOk("reset_password",acc.uid);
   send(conn,{t:"auth_ok",action:"reset_password",username:acc.username,uid:acc.uid,session,cloud:cloudInfo(acc)});
 }
 async function handleGoogle(conn,m){
@@ -556,10 +606,12 @@ async function handleGoogle(conn,m){
       email,googleSub:info.sub,created:now(),save:null,saveRev:0,saveAt:0,sessions:{}};
     store.accounts[username.toLowerCase()]=acc; store.uidAccount[uid]=username.toLowerCase();
     claimName(username,uid);
-    if(!store.players[uid])store.players[uid]={name:acc.name,seen:now()};
+    if(!store.players[uid])store.players[uid]={name:acc.name,seen:now(),firstSeen:now()};
+    recordHistory(acc,"account_created","google");
     googleNew=true;
   } else { acc.googleSub=info.sub; if(email&&!acc.email)acc.email=email; }
-  const session=makeSession(acc); conn.account=acc.username.toLowerCase(); saveStore();
+  const session=makeSession(acc); conn.account=acc.username.toLowerCase();
+  noteLogin(acc,"google"); saveStore();
   if(googleNew)adminCounters.registrations++; authOk("google",acc.uid);
   send(conn,{t:"auth_ok",action:"google",username:acc.username,uid:acc.uid,session,cloud:cloudInfo(acc)});
 }
@@ -609,9 +661,14 @@ async function handleAuth(conn, m) {
     store.uidAccount[uid] = key;
     claimName(username, uid); /* account username is the nickname */
     if (!store.players[uid])
-      store.players[uid] = { name: acc.name, seen: now() };
+      store.players[uid] = { name: acc.name, seen: now(), firstSeen: now() };
+    if (Array.isArray(store.players[uid].history) &&
+        store.players[uid].history.length)
+      acc.history = store.players[uid].history.slice(-HISTORY_CAP);
+    recordHistory(acc, "account_created", "password");
     const session = makeSession(acc);
     conn.account = key;
+    noteLogin(acc, "register");
     saveStore();
     authOk("register", uid);
     send(conn, { t: "auth_ok", action: "register", username,
@@ -641,6 +698,7 @@ async function handleAuth(conn, m) {
     }
     const session = makeSession(acc);
     conn.account = key;
+    noteLogin(acc, "password");
     saveStore();
     authOk("login", acc.uid);
     send(conn, { t: "auth_ok", action: "login",
@@ -671,6 +729,7 @@ async function handleAuth(conn, m) {
     acc.salt = crypto.randomBytes(16).toString("hex");
     acc.pass = await hashPassword(next, acc.salt);
     acc.sessions = {}; /* other devices must login again */
+    recordHistory(acc, "password_changed", "");
     const session = makeSession(acc);
     saveStore();
     authOk("change_password", acc.uid);
@@ -769,10 +828,14 @@ function handle(conn, m) {
     adminLog("info", "player online " + conn.name + " uid " + id +
       (accForName ? " (account)" : " (guest)") +
       " online now " + clients.size);
-    store.players[id] = {
+    const isFirstSeen = !known;
+    store.players[id] = Object.assign({}, known, {
       name: conn.name, seen: now(),
+      firstSeen: (known && known.firstSeen) || now(),
       tokenHash: tokenHash || (known && known.tokenHash) || null
-    };
+    });
+    if (isFirstSeen && !accForName)
+      recordHistory(store.players[id], "first_seen", "guest");
     saveStore();
     const acc = conn.account ? store.accounts[conn.account] : null;
     send(conn, {
@@ -835,6 +898,9 @@ function handle(conn, m) {
         break;
       }
       const final = uniqueName(m.name, conn.playerId);
+      if (final !== conn.name)
+        recordHistoryUid(conn.playerId, "name_changed",
+          conn.name + " -> " + final);
       conn.name = final;
       claimName(final, conn.playerId);
       if (store.players[conn.playerId])
@@ -888,6 +954,12 @@ function handle(conn, m) {
       acc.save = blob;
       acc.saveAt = updatedAt;
       acc.saveRev = (acc.saveRev || 0) + 1;
+      const hist = Array.isArray(acc.history) ? acc.history : [];
+      let lastSyncEv = 0;
+      for (let i = hist.length - 1; i >= 0; i--)
+        if (hist[i].type === "cloud_sync") { lastSyncEv = hist[i].ts; break; }
+      if (now() - lastSyncEv > 5 * 60 * 1000)
+        recordHistory(acc, "cloud_sync", "rev " + acc.saveRev);
       saveStore();
       send(conn, { t: "cloud_saved", rev: acc.saveRev,
         updatedAt: acc.saveAt });
@@ -895,6 +967,7 @@ function handle(conn, m) {
     }
     case "auth_logout": {
       const acc = conn.account ? store.accounts[conn.account] : null;
+      if (acc) recordHistory(acc, "logout", "");
       if (acc && m.session && acc.sessions)
         delete acc.sessions[sha256(m.session)];
       conn.account = null;
@@ -1005,6 +1078,9 @@ function handle(conn, m) {
         players: list.map((p, i) => ({
           id: p.id, name: p.name, spawn: i, team: "blue" }))
       });
+      list.forEach((p) => recordHistoryUid(p.id, "match_started",
+        room.mode + " " + room.map + " room " + room.code +
+        " players " + list.length));
       broadcastRoom(room, roomView(room));
       notifyFriendsOf(conn.playerId);
       adminLog("info", "room " + room.code + " " + room.mode +
@@ -1499,58 +1575,208 @@ function adminStats() {
     lastError: adminCounters.lastFailure
   };
 }
+/* ---------- inventory extraction from cloud save (v2.3) ----------
+   The save blob shape varies by game version, so look for owned-
+   item sections under likely keys in the blob / inner save /
+   profile. Output is sanitised + capped: never password hashes,
+   email, googleSub, session/reset tokens, redeem codes, or the
+   raw save blob. */
+const INVENTORY_KEYS = ["owned", "inventory", "items", "characters",
+  "heroes", "pets", "emotes", "outfits", "wardrobe", "weapons",
+  "skins", "vehicles", "suits", "collection", "unlocked",
+  "equipped", "avatars", "guns", "melee", "passes", "rewards"];
+const SENSITIVE_KEY = /pass|hash|salt|token|session|email|google|reset|secret|code/i;
+function safeScalar(v) {
+  if (typeof v === "string") return v.slice(0, 80);
+  if (typeof v === "number" && Number.isFinite(v)) return v;
+  if (typeof v === "boolean") return v;
+  return null;
+}
+function safeEntry(v) {
+  const sc = safeScalar(v);
+  if (sc !== null) return sc;
+  if (v && typeof v === "object" && !Array.isArray(v)) {
+    const out = {};
+    ["id", "name", "type", "key", "title", "count", "qty", "level",
+     "rarity", "equipped", "owned"].forEach((k) => {
+      if (k in v) { const sv = safeScalar(v[k]); if (sv !== null) out[k] = sv; }
+    });
+    if (Object.keys(out).length) return out;
+    /* unknown object shape: keep its safe scalar fields, capped */
+    for (const k of Object.keys(v).slice(0, 12)) {
+      if (SENSITIVE_KEY.test(k)) continue;
+      const sv = safeScalar(v[k]);
+      if (sv !== null) out[String(k).slice(0, 40)] = sv;
+    }
+    return Object.keys(out).length ? out : null;
+  }
+  return null;
+}
+function safeSection(v) {
+  if (Array.isArray(v)) {
+    const out = [];
+    for (const e of v.slice(0, 200)) {
+      const se = safeEntry(e);
+      if (se !== null) out.push(se);
+    }
+    return out;
+  }
+  if (v && typeof v === "object") {
+    const out = {};
+    let n = 0;
+    for (const k of Object.keys(v)) {
+      if (n >= 200) break;
+      if (SENSITIVE_KEY.test(k)) continue;
+      const se = Array.isArray(v[k]) ? safeSection(v[k]) : safeEntry(v[k]);
+      if (se !== null) { out[String(k).slice(0, 60)] = se; n++; }
+    }
+    return out;
+  }
+  return safeScalar(v);
+}
+function sectionCount(v) {
+  if (Array.isArray(v)) return v.length;
+  if (v && typeof v === "object") {
+    const vals = Object.values(v);
+    if (vals.some((x) => Array.isArray(x)))
+      return vals.reduce((n, x) => n + sectionCount(x), 0);
+    return Object.keys(v).length;
+  }
+  return v === null || v === undefined ? 0 : 1;
+}
+function extractInventory(acc) {
+  const inv = {};
+  const blob = acc && acc.save;
+  if (!blob || typeof blob !== "object") return inv;
+  const inner = (blob.save && typeof blob.save === "object")
+    ? blob.save : blob;
+  const containers = [inner, blob,
+    (inner.profile && typeof inner.profile === "object") ? inner.profile : null,
+    (blob.profile && typeof blob.profile === "object") ? blob.profile : null,
+    (inner.inventory && typeof inner.inventory === "object" &&
+     !Array.isArray(inner.inventory)) ? inner.inventory : null,
+    (inner.owned && typeof inner.owned === "object" &&
+     !Array.isArray(inner.owned)) ? inner.owned : null,
+    (blob.owned && typeof blob.owned === "object" &&
+     !Array.isArray(blob.owned)) ? blob.owned : null
+  ].filter(Boolean);
+  for (const key of INVENTORY_KEYS) {
+    for (const c of containers) {
+      if (c === inner.inventory && key === "inventory") continue;
+      if (key in c && c[key] !== null && c[key] !== undefined) {
+        const sec = safeSection(c[key]);
+        if (sec !== null && sectionCount(sec) > 0) { inv[key] = sec; break; }
+        if (sec !== null && !(key in inv)) inv[key] = sec;
+      }
+    }
+  }
+  /* equipped character/pet/outfit wherever the save keeps them */
+  const eq = {};
+  const eqKeys = { character: ["equippedCharacter", "character",
+      "hero", "equippedHero"],
+    pet: ["equippedPet", "pet"],
+    outfit: ["equippedOutfit", "outfit", "suit", "equippedSuit"],
+    weapon: ["equippedWeapon", "weapon", "gun"],
+    avatar: ["equippedAvatar", "avatar"] };
+  for (const slot of Object.keys(eqKeys)) {
+    for (const c of containers) {
+      let found = false;
+      for (const k of eqKeys[slot]) {
+        if (k in c) {
+          const sv = safeEntry(c[k]);
+          if (sv !== null && sv !== "") { eq[slot] = sv; found = true; break; }
+        }
+      }
+      if (found) break;
+    }
+  }
+  /* wrapper sections (owned:{characters:[...]}) duplicate the
+     top-level sections extracted from them — keep only one copy */
+  for (const wrap of ["owned", "inventory"]) {
+    if (inv[wrap] && typeof inv[wrap] === "object" &&
+        !Array.isArray(inv[wrap]) &&
+        Object.keys(inv[wrap]).some((k) => k in inv && k !== wrap))
+      delete inv[wrap];
+  }
+  for (const k of Object.keys(inv))
+    if (k !== "equipped" && sectionCount(inv[k]) === 0) delete inv[k];
+  if (Object.keys(eq).length)
+    inv.equipped = Object.assign({}, inv.equipped &&
+      typeof inv.equipped === "object" && !Array.isArray(inv.equipped)
+      ? inv.equipped : {}, eq);
+  return inv;
+}
+function inventoryCount(inv) {
+  let n = 0;
+  for (const k of Object.keys(inv || {}))
+    if (k !== "equipped") n += sectionCount(inv[k]);
+  return n;
+}
+function historyView(target, limit) {
+  const hist = target && Array.isArray(target.history)
+    ? target.history : [];
+  /* newest first, capped */
+  return hist.slice(-limit).reverse().map((e) => ({
+    ts: e.ts || null, type: e.type || "", detail: e.detail || ""
+  }));
+}
+function adminPlayerView(uid, historyLimit) {
+  const user = store.uidAccount[uid];
+  const acc = user ? store.accounts[user] : null;
+  const guest = store.players[uid] || {};
+  if (!acc && !store.players[uid]) return null;
+  const conn = clients.get(uid);
+  const createdAt = acc ? (acc.created || null) : null;
+  const firstSeen = guest.firstSeen || createdAt || guest.seen || null;
+  const lastLoginAt = acc ? (acc.lastLoginAt || null) : null;
+  const lastSeen = guest.seen || null;
+  const lastActivityAt = Math.max(lastLoginAt || 0, lastSeen || 0,
+    createdAt || 0, firstSeen || 0) || null;
+  const inv = acc ? extractInventory(acc) : {};
+  return Object.assign({
+    username: acc ? acc.username : (guest.name || uid),
+    uid, registered: !!acc,
+    googleLinked: !!(acc && acc.googleSub),
+    online: !!conn,
+    inMatch: !!(conn && conn.room && conn.room.started),
+    room: conn && conn.room ? conn.room.code : null,
+    roomCode: conn && conn.room ? conn.room.code : null,
+    roomMode: conn && conn.room ? conn.room.mode : null,
+    roomMap: conn && conn.room ? conn.room.map : null,
+    roomStarted: !!(conn && conn.room && conn.room.started),
+    lastSeen, createdAt, firstSeen, lastLoginAt,
+    loginCount: acc ? (acc.loginCount || 0) : 0,
+    lastActivityAt,
+    isNew: !!((createdAt || firstSeen) &&
+      now() - (createdAt || firstSeen) < 7 * 24 * 3600 * 1000),
+    hasCloudSave: !!(acc && acc.save),
+    saveRev: acc ? (acc.saveRev || 0) : 0,
+    saveAt: acc ? (acc.saveAt || null) : null,
+    inventory: inv,
+    inventoryCount: inventoryCount(inv),
+    history: historyView(acc || guest, historyLimit || 50)
+  }, acc ? saveStats(acc) : { level: null, xp: null, wins: null,
+    kills: null, matches: null, coins: null, sCoins: null });
+}
+
 function adminPlayers() {
-  const byUid = new Map();
+  const uids = new Set();
   for (const key of Object.keys(store.accounts)) {
     const acc = store.accounts[key];
-    if (!acc || !acc.uid) continue;
-    const conn = clients.get(acc.uid);
-    byUid.set(acc.uid, Object.assign({
-      username: acc.username, uid: acc.uid, registered: true,
-      googleLinked: !!acc.googleSub,
-      online: !!conn,
-      inMatch: !!(conn && conn.room && conn.room.started),
-      room: conn && conn.room ? conn.room.code : null,
-      roomCode: conn && conn.room ? conn.room.code : null,
-      roomMode: conn && conn.room ? conn.room.mode : null,
-      roomMap: conn && conn.room ? conn.room.map : null,
-      roomStarted: !!(conn && conn.room && conn.room.started),
-      lastSeen: (store.players[acc.uid] || {}).seen || null,
-      createdAt: acc.created || null,
-      hasCloudSave: !!acc.save,
-      saveRev: acc.saveRev || 0, saveAt: acc.saveAt || null
-    }, saveStats(acc)));
+    if (acc && acc.uid) uids.add(acc.uid);
   }
-  for (const uid of Object.keys(store.players)) {
-    if (byUid.has(uid)) continue;
-    const conn = clients.get(uid);
-    byUid.set(uid, {
-      username: store.players[uid].name || uid, uid,
-      registered: false, googleLinked: false,
-      online: !!conn,
-      inMatch: !!(conn && conn.room && conn.room.started),
-      room: conn && conn.room ? conn.room.code : null,
-      roomCode: conn && conn.room ? conn.room.code : null,
-      roomMode: conn && conn.room ? conn.room.mode : null,
-      roomMap: conn && conn.room ? conn.room.map : null,
-      roomStarted: !!(conn && conn.room && conn.room.started),
-      lastSeen: store.players[uid].seen || null,
-      createdAt: null, hasCloudSave: false, saveRev: 0, saveAt: null,
-      level: null, xp: null, wins: null, kills: null, matches: null,
-      coins: null, sCoins: null
+  for (const uid of Object.keys(store.players)) uids.add(uid);
+  const players = [...uids]
+    .map((uid) => adminPlayerView(uid, 50))
+    .filter(Boolean)
+    .sort((a, b) => {
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      const d = (b.lastActivityAt || 0) - (a.lastActivityAt || 0);
+      if (d) return d;
+      return String(a.username).localeCompare(String(b.username));
     });
-  }
-  const players = [...byUid.values()].sort((a, b) => {
-    if (a.online !== b.online) return a.online ? -1 : 1;
-    const la = a.level, lb = b.level;
-    if (la !== lb) {
-      if (la === null) return 1;
-      if (lb === null) return -1;
-      return lb - la;
-    }
-    return String(a.username).localeCompare(String(b.username));
-  });
-  return { ok: true, total: players.length,
+  return { ok: true, version: VERSION, serverTime: now(),
+    total: players.length, count: players.length,
     online: players.filter((pl) => pl.online).length, players };
 }
 
@@ -1566,6 +1792,19 @@ const server = http.createServer((req, res) => {
   if (pathname === "/admin/stats") { sendJson(res, adminStats()); return; }
   if (pathname === "/admin/players") {
     sendJson(res, adminPlayers()); return;
+  }
+  if (pathname === "/admin/player") {
+    const uid = cleanUid(query.get("uid") || "");
+    const view = uid ? adminPlayerView(uid, HISTORY_CAP) : null;
+    if (!view) {
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: false, error: "player not found",
+        serverTime: now() }));
+      return;
+    }
+    sendJson(res, { ok: true, version: VERSION, serverTime: now(),
+      player: view });
+    return;
   }
   if (pathname === "/admin/logs") {
     /* newest first; ?level=info|warn|error, ?limit=1..200 (default 100) */
