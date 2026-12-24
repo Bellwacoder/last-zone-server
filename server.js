@@ -43,7 +43,7 @@ const DATA_FILE = process.env.DATA_FILE ||
 const MAX_ROOM = 4; /* one squad */
 const GRACE_MS = 120000; /* reconnect window mid-match (network drop) */
 const VERSION = "2.1.0";
-const CAPS = ["auth", "cloud", "authdmg", "party", "voice"];
+const CAPS = ["auth", "cloud", "authdmg", "party", "voice", "google", "reset"];
 const MODES = ["classic", "quick", "longshot", "tdm"];
 const MAPS = ["last", "desert", "snow", "small", "volcano"];
 const SESSION_MS = 180 * 24 * 3600 * 1000;
@@ -430,6 +430,69 @@ function authRateOk(conn) {
   conn.authTimes.push(t);
   return true;
 }
+
+function cleanEmail(e){e=String(e||"").trim().toLowerCase();return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e)&&e.length<=120?e:null;}
+function findAccountByEmail(email){for(const k of Object.keys(store.accounts)){const a=store.accounts[k];if(a&&a.email===email)return a;}return null;}
+async function sendResetEmail(to,code){
+  const key=process.env.RESEND_API_KEY, from=process.env.MAIL_FROM;
+  if(!key||!from) return false;
+  const r=await fetch("https://api.resend.com/emails",{method:"POST",
+    headers:{Authorization:"Bearer "+key,"Content-Type":"application/json"},
+    body:JSON.stringify({from,to:[to],subject:"Last Zone password reset code",
+      text:"Your Last Zone verification code is "+code+". It expires in 10 minutes. If you did not ask for this, ignore this email."})});
+  return r.ok;
+}
+async function handleForgot(conn,m){
+  const id=String(m.identifier||"").trim().toLowerCase();
+  const acc=store.accounts[id]||findAccountByEmail(cleanEmail(id)||"");
+  if(!acc||!acc.email){send(conn,{t:"auth_error",msg:"No account with that username/email, or no email saved for recovery"});return;}
+  const code=String(crypto.randomInt(100000,1000000));
+  acc.resetHash=sha256(code); acc.resetExp=now()+10*60*1000; acc.resetTries=0; saveStore();
+  const sent=await sendResetEmail(acc.email,code).catch(()=>false);
+  if(!sent){send(conn,{t:"auth_error",msg:"Email sending is not set up on the server yet"});return;}
+  send(conn,{t:"auth_forgot_sent",msg:"Verification code sent to your email"});
+}
+async function handleReset(conn,m){
+  const id=String(m.identifier||"").trim().toLowerCase();
+  const acc=store.accounts[id]||findAccountByEmail(cleanEmail(id)||"");
+  const code=String(m.code||"").trim(), next=String(m.newPassword||"");
+  if(!acc||!acc.resetHash||acc.resetExp<now()){send(conn,{t:"auth_error",msg:"Code expired — ask for a new code"});return;}
+  acc.resetTries=(acc.resetTries||0)+1;
+  if(acc.resetTries>5){acc.resetHash=null;saveStore();send(conn,{t:"auth_error",msg:"Too many wrong codes — ask for a new code"});return;}
+  if(sha256(code)!==acc.resetHash){saveStore();send(conn,{t:"auth_error",msg:"Wrong verification code"});return;}
+  if(next.length<6||next.length>72){send(conn,{t:"auth_error",msg:"New password needs 6+ characters"});return;}
+  acc.salt=crypto.randomBytes(16).toString("hex");
+  acc.pass=await hashPassword(next,acc.salt);
+  acc.resetHash=null; acc.sessions={};
+  const session=makeSession(acc); conn.account=acc.username.toLowerCase(); saveStore();
+  send(conn,{t:"auth_ok",action:"reset_password",username:acc.username,uid:acc.uid,session,cloud:cloudInfo(acc)});
+}
+async function handleGoogle(conn,m){
+  const clientId=process.env.GOOGLE_CLIENT_ID;
+  if(!clientId){send(conn,{t:"auth_error",msg:"Google login setup pending on server"});return;}
+  const idToken=String(m.idToken||"");
+  if(!idToken){send(conn,{t:"auth_error",msg:"Google sign-in failed"});return;}
+  let info;
+  try{const r=await fetch("https://oauth2.googleapis.com/tokeninfo?id_token="+encodeURIComponent(idToken));info=await r.json();}catch(e){info=null;}
+  if(!info||info.aud!==clientId||!info.sub){send(conn,{t:"auth_error",msg:"Google sign-in could not be verified"});return;}
+  const email=cleanEmail(info.email);
+  let acc=null;
+  for(const k of Object.keys(store.accounts)){const a=store.accounts[k];if(a&&(a.googleSub===info.sub||(email&&a.email===email))){acc=a;break;}}
+  if(!acc){
+    let base=(email?email.split("@")[0]:"player").replace(/[^A-Za-z0-9_]/g,"").slice(0,12)||"player";
+    if(base.length<3)base="player"+base;
+    let username=base,n=1;
+    while(store.accounts[username.toLowerCase()]){username=(base.slice(0,13)+n);n++;}
+    const uid=newUid(); const salt=crypto.randomBytes(16).toString("hex");
+    acc={username,uid,name:username,salt,pass:await hashPassword(crypto.randomBytes(24).toString("hex"),salt),
+      email,googleSub:info.sub,created:now(),save:null,saveRev:0,saveAt:0,sessions:{}};
+    store.accounts[username.toLowerCase()]=acc; store.uidAccount[uid]=username.toLowerCase();
+    claimName(username,uid);
+    if(!store.players[uid])store.players[uid]={name:acc.name,seen:now()};
+  } else { acc.googleSub=info.sub; if(email&&!acc.email)acc.email=email; }
+  const session=makeSession(acc); conn.account=acc.username.toLowerCase(); saveStore();
+  send(conn,{t:"auth_ok",action:"google",username:acc.username,uid:acc.uid,session,cloud:cloudInfo(acc)});
+}
 async function handleAuth(conn, m) {
   if (!authRateOk(conn)) {
     send(conn, { t: "auth_error", msg: "Too many tries — wait a minute" });
@@ -466,6 +529,7 @@ async function handleAuth(conn, m) {
     const pass = await hashPassword(password, salt);
     const acc = {
       username, uid, name: username, salt, pass,
+      email: cleanEmail(m.email) || null, googleSub: null,
       created: now(), save: null, saveRev: 0, saveAt: 0, sessions: {}
     };
     store.accounts[key] = acc;
@@ -554,6 +618,12 @@ function num(v, lo, hi) {
 }
 function handle(conn, m) {
   if (!m || typeof m.t !== "string") return;
+  if (m.t === "auth_forgot" || m.t === "auth_reset" || m.t === "auth_google") {
+    if (!authRateOk(conn)) { send(conn,{t:"auth_error",msg:"Too many tries — wait a minute"}); return; }
+    const fn = m.t==="auth_forgot"?handleForgot:m.t==="auth_reset"?handleReset:handleGoogle;
+    fn(conn,m).catch((e)=>{console.error("auth error",e);send(conn,{t:"auth_error",msg:"Server error — try again"});});
+    return;
+  }
   if (m.t === "auth_register" || m.t === "auth_login" ||
       m.t === "auth_change_password") {
     handleAuth(conn, m).catch((e) => {
@@ -1229,6 +1299,16 @@ const server = http.createServer((req, res) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
   if (req.method === "OPTIONS") { res.writeHead(204); res.end(); return; }
+  if (req.url === "/version") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({
+      ok: true, game: "last-zone",
+      latestVersion: process.env.LATEST_GAME_VERSION || "4.3.0",
+      updateUrl: process.env.UPDATE_URL || "",
+      message: process.env.UPDATE_MESSAGE || "A new update is available. Please update Last Zone to the latest version."
+    }));
+    return;
+  }
   if (req.url === "/health") {
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({
