@@ -44,7 +44,7 @@ const DATA_FILE = process.env.DATA_FILE ||
     : path.join(__dirname, "data-" + ROLE + ".json"));
 const MAX_ROOM = 4; /* one squad */
 const GRACE_MS = 120000; /* reconnect window mid-match (network drop) */
-const VERSION = "2.2.0";
+const VERSION = "2.2.1";
 const CAPS = ["auth", "cloud", "authdmg", "party", "voice", "google", "reset", "admin"];
 const MODES = ["classic", "quick", "longshot", "tdm"];
 const MAPS = ["last", "desert", "snow", "small", "volcano"];
@@ -1622,12 +1622,27 @@ const server = http.createServer((req, res) => {
 <div id="g_id_onload" data-client_id="${cid}" data-callback="onCred" data-auto_prompt="false"></div>
 <div class="g_id_signin" data-type="standard" data-size="large" data-theme="filled_black" data-text="continue_with" data-shape="pill"></div>
 <p id="msg"></p>
+<p><a id="back" href="#" style="display:none;background:#f5b301;color:#111;
+padding:14px 28px;border-radius:999px;text-decoration:none;font-weight:700">
+RETURN TO GAME</a></p>
 <script>
 function onCred(r){
   document.getElementById('msg').textContent='Signed in. Returning to game...';
-  try{ if(window.opener) window.opener.postMessage({type:'lastzone-google',idToken:r.credential},'*'); }catch(e){}
   try{ localStorage.setItem('lastzone-google-token',r.credential); }catch(e){}
-  setTimeout(function(){ try{window.close();}catch(e){} },800);
+  if(window.opener){
+    /* desktop popup: hand the token back to the game window */
+    try{ window.opener.postMessage({type:'lastzone-google',idToken:r.credential},'*'); }catch(e){}
+    setTimeout(function(){ try{window.close();}catch(e){} },800);
+  }else{
+    /* phone: this page runs in the real browser (Google blocks
+       sign-in inside app WebViews), so deep-link back into the
+       app with the token. Button is the fallback if the browser
+       blocks the automatic redirect. */
+    var deep='lastzone://auth?idToken='+encodeURIComponent(r.credential);
+    var b=document.getElementById('back');
+    b.href=deep; b.style.display='inline-block';
+    setTimeout(function(){ location.href=deep; },400);
+  }
 }
 </script></body>`);
     return;
