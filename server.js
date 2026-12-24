@@ -1309,6 +1309,39 @@ const server = http.createServer((req, res) => {
     }));
     return;
   }
+
+  if (req.url === "/privacy") {
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end(`<!doctype html><title>Last Zone Privacy Policy</title>
+<body style="font-family:system-ui;background:#101613;color:#e8f0e4;padding:32px;max-width:720px;margin:auto;line-height:1.6">
+<h1>Last Zone — Privacy Policy</h1>
+<p>Last Zone is a battle royale game. When you sign in with Google, we receive your Google account ID, email address and name only to create and identify your game account. We store your game username, progress, coins, purchases and settings so they can be restored on your devices.</p>
+<p>We do not sell your personal data. We do not access your Gmail, Drive, contacts or photos. Passwords are stored hashed, never in plain text.</p>
+<p>To delete your account and data, contact the developer through the game support channel and we will remove your account data.</p>
+<p>Last updated: 24 December 2026.</p></body>`);
+    return;
+  }
+  if (req.url === "/auth/google") {
+    const cid = process.env.GOOGLE_CLIENT_ID || "";
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end(`<!doctype html><title>Last Zone — Google Sign-In</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<script src="https://accounts.google.com/gsi/client" async defer></script>
+<body style="font-family:system-ui;background:#101613;color:#e8f0e4;padding:32px;text-align:center">
+<h1>LAST ZONE</h1><p>Sign in with Google to continue</p>
+<div id="g_id_onload" data-client_id="${cid}" data-callback="onCred" data-auto_prompt="false"></div>
+<div class="g_id_signin" data-type="standard" data-size="large" data-theme="filled_black" data-text="continue_with" data-shape="pill"></div>
+<p id="msg"></p>
+<script>
+function onCred(r){
+  document.getElementById('msg').textContent='Signed in. Returning to game...';
+  try{ if(window.opener) window.opener.postMessage({type:'lastzone-google',idToken:r.credential},'*'); }catch(e){}
+  try{ localStorage.setItem('lastzone-google-token',r.credential); }catch(e){}
+  setTimeout(function(){ try{window.close();}catch(e){} },800);
+}
+</script></body>`);
+    return;
+  }
   if (req.url === "/health") {
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({
