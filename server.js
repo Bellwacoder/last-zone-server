@@ -48,7 +48,7 @@ const DATA_FILE = process.env.DATA_FILE ||
     : path.join(__dirname, "data-" + ROLE + ".json"));
 const MAX_ROOM = 4; /* one squad */
 const GRACE_MS = 120000; /* reconnect window mid-match (network drop) */
-const VERSION = "2.3.1";
+const VERSION = "2.3.2";
 const CAPS = ["auth", "cloud", "authdmg", "party", "voice", "google", "reset", "admin"];
 const MODES = ["classic", "quick", "longshot", "tdm"];
 const MAPS = ["last", "desert", "snow", "small", "volcano"];
@@ -1581,10 +1581,30 @@ function adminStats() {
    profile. Output is sanitised + capped: never password hashes,
    email, googleSub, session/reset tokens, redeem codes, or the
    raw save blob. */
-const INVENTORY_KEYS = ["owned", "inventory", "items", "characters",
-  "heroes", "pets", "emotes", "outfits", "wardrobe", "weapons",
-  "skins", "vehicles", "suits", "collection", "unlocked",
-  "equipped", "avatars", "guns", "melee", "passes", "rewards"];
+/* save key -> friendly section name (game save uses ownedX keys) */
+const INVENTORY_KEY_MAP = {
+  owned: "owned", inventory: "inventory", items: "items",
+  characters: "characters", ownedChars: "characters",
+  ownedCharacters: "characters", heroes: "heroes",
+  pets: "pets", ownedPets: "pets",
+  emotes: "emotes", ownedEmotes: "emotes",
+  outfits: "outfits", ownedOutfits: "outfits",
+  wear: "wear", ownedWear: "wear",
+  skins: "skins", ownedSkins: "skins",
+  suits: "suits", ownedSuits: "suits",
+  vehicleSkins: "vehicleSkins", ownedVehicleSkins: "vehicleSkins",
+  avatars: "avatars", ownedAvatars: "avatars",
+  parachutes: "parachutes", ownedChutes: "parachutes",
+  ownedParachutes: "parachutes",
+  maps: "maps", ownedMaps: "maps",
+  wardrobe: "wardrobe", weapons: "weapons", ownedWeapons: "weapons",
+  vehicles: "vehicles", ownedVehicles: "vehicles",
+  collection: "collection", unlocked: "unlocked",
+  equipped: "equipped", equippedWear: "equippedWear",
+  guns: "guns", ownedGuns: "guns", melee: "melee",
+  passes: "passes", rewards: "rewards"
+};
+const INVENTORY_KEYS = Object.keys(INVENTORY_KEY_MAP);
 const SENSITIVE_KEY = /pass|hash|salt|token|session|email|google|reset|secret|code/i;
 function safeScalar(v) {
   if (typeof v === "string") return v.slice(0, 80);
@@ -1665,8 +1685,10 @@ function extractInventory(acc) {
       if (c === inner.inventory && key === "inventory") continue;
       if (key in c && c[key] !== null && c[key] !== undefined) {
         const sec = safeSection(c[key]);
-        if (sec !== null && sectionCount(sec) > 0) { inv[key] = sec; break; }
-        if (sec !== null && !(key in inv)) inv[key] = sec;
+        const outKey = INVENTORY_KEY_MAP[key] || key;
+        if (sec !== null && sectionCount(sec) > 0 &&
+            sectionCount(inv[outKey]) === 0) { inv[outKey] = sec; break; }
+        if (sec !== null && !(outKey in inv)) inv[outKey] = sec;
       }
     }
   }
@@ -1709,7 +1731,7 @@ function extractInventory(acc) {
 function inventoryCount(inv) {
   let n = 0;
   for (const k of Object.keys(inv || {}))
-    if (k !== "equipped") n += sectionCount(inv[k]);
+    if (k !== "equipped" && k !== "equippedWear") n += sectionCount(inv[k]);
   return n;
 }
 function historyView(target, limit) {
