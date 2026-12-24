@@ -456,6 +456,9 @@ async function handleForgot(conn,m){
   const id=String(m.identifier||"").trim().toLowerCase();
   const acc=store.accounts[id]||findAccountByEmail(cleanEmail(id)||"");
   if(!acc||!acc.email){send(conn,{t:"auth_error",msg:"No account with that username/email, or no email saved for recovery"});return;}
+  const dayKey=new Date(now()+5.5*3600*1000).toISOString().slice(0,10);
+  if(acc.resetDay===dayKey){send(conn,{t:"auth_error",msg:"Only 1 OTP per day. Try again tomorrow"});return;}
+  acc.resetDay=dayKey;
   const code=String(crypto.randomInt(100000,1000000));
   acc.resetHash=sha256(code); acc.resetExp=now()+10*60*1000; acc.resetTries=0; saveStore();
   const sent=await sendResetEmail(acc.email,code).catch(()=>false);
