@@ -28,16 +28,42 @@
    Health: GET /health -> {ok,version,rooms,playersOnline,...}
    Admin (read-only JSON, no secrets/PII):
      GET /admin/stats /admin/players /admin/player?uid= /admin/logs
-     /admin/failures. v2.3: per-player history (last 100 events,
+     /admin/failures. v2.4: admin broadcast messages —
+     POST/GET/DELETE /admin/messages (ADMIN_TOKEN env required),
+     public GET /messages?category=rewards|event|notice for the
+     game inbox, persisted in DATA_FILE. v2.5: redeem codes +
+     item catalog — owner adds codes/items from GRENYTE Admin
+     (POST/GET/DELETE /admin/redeem-codes, /admin/items,
+     ADMIN_TOKEN), game verifies codes ONLY on the server
+     (POST /redeem; no code/amount logic in the game file) and
+     syncs the catalog publicly (GET /items). Codes are stored
+     hashed, never in plain text. v2.3: per-player history
+     (last 100 events,
      persisted), lastLoginAt/loginCount, inventory extracted from
      the cloud save; players sorted online-first, then most recent
-     activity, so new logins surface at the top.
+     activity, so new logins surface at the top. Billboard photo:
+     admin uploads one JPG/PNG (POST /admin/billboard, ADMIN_TOKEN,
+     base64 JSON or multipart, max 2 MB); the game polls public
+     GET /billboard-info and fetches GET /billboard-image?v=<updated_at>
+     (ETag + immutable cache when v matches). DELETE /admin/billboard
+     removes it back to the game default. Photo file lives next to
+     DATA_FILE (same persistent volume), metadata in the store.
+     Lobby music: admin uploads one MP3/OGG/WAV + volume 0-100
+     (POST /admin/lobby-music, ADMIN_TOKEN, base64 JSON or
+     multipart/raw, max 10 MB); the game polls public
+     GET /lobby-music-info and fetches
+     GET /lobby-music-file?v=<updated_at> (ETag + immutable cache
+     when v matches). DELETE /admin/lobby-music removes it back
+     to the game default music at the default volume. Music file
+     lives next to DATA_FILE (same persistent volume), metadata
+     in store.lobbyMusic.
    ============================================================ */
 "use strict";
 const http = require("http");
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
+const GameConfig = require("./game_config.js");
 
 const PORT = parseInt(process.env.PORT || "8787", 10);
 const HOST = process.env.HOST || "0.0.0.0";
@@ -48,8 +74,8 @@ const DATA_FILE = process.env.DATA_FILE ||
     : path.join(__dirname, "data-" + ROLE + ".json"));
 const MAX_ROOM = 4; /* one squad */
 const GRACE_MS = 120000; /* reconnect window mid-match (network drop) */
-const VERSION = "2.3.2";
-const CAPS = ["auth", "cloud", "authdmg", "party", "voice", "google", "reset", "admin"];
+const VERSION = "2.10.0";
+const CAPS = ["auth", "cloud", "authdmg", "party", "voice", "google", "reset", "admin", "messages", "worldchat", "redeem", "catalog", "control", "events", "bans", "mailbox", "matchmaking100", "store", "missions", "pass", "leaderboard", "spectate", "avatar", "fcm", "servermode", "passconfig", "gameconfig", "suspend", "gaminguid", "matchmakingpool", "billboard", "adminstats", "lobbymusic", "mailinbox", "frienddm", "giftcoins", "matchhistory", "equippedsync", "tdm4v4", "rankedflag", "anticheat", "zoneauth", "communitychat", "contentupdate"];
 const MODES = ["classic", "quick", "longshot", "tdm"];
 const MAPS = ["last", "desert", "snow", "small", "volcano"];
 const SESSION_MS = 180 * 24 * 3600 * 1000;
@@ -108,10 +134,25 @@ process.on("unhandledRejection", (e) => {
 
 /* ---------- persistent store: players, friends, accounts ---------- */
 let store = { players: {}, friends: {}, requests: {}, aliases: {},
-  accounts: {}, uidAccount: {}, names: {} };
+  accounts: {}, uidAccount: {}, names: {}, adminMessages: [],
+  worldChat: [], communityChat: [], redeemCodes: [], catalogItems: [],
+  bans: {}, mutes: {}, gameControl: null, events: [],
+  playerMailbox: {}, audit: [] };
 try {
   const raw = JSON.parse(fs.readFileSync(DATA_FILE, "utf8"));
   if (raw && typeof raw === "object") store = Object.assign(store, raw);
+  if (!Array.isArray(store.adminMessages)) store.adminMessages = [];
+  if (!Array.isArray(store.worldChat)) store.worldChat = [];
+  if (!Array.isArray(store.communityChat)) store.communityChat = [];
+
+  if (!Array.isArray(store.redeemCodes)) store.redeemCodes = [];
+  if (!Array.isArray(store.catalogItems)) store.catalogItems = [];
+  if (!Array.isArray(store.events)) store.events = [];
+  if (!Array.isArray(store.audit)) store.audit = [];
+  ["bans", "mutes", "playerMailbox"].forEach((k) => {
+    if (!store[k] || typeof store[k] !== "object" || Array.isArray(store[k]))
+      store[k] = {};
+  });
   ["players", "friends", "requests", "aliases", "accounts",
    "uidAccount", "names"].forEach((k) => {
     if (!store[k] || typeof store[k] !== "object" || Array.isArray(store[k]))
@@ -150,21 +191,67 @@ function sha256(s) {
   return crypto.createHash("sha256").update(String(s)).digest("hex");
 }
 function cleanName(n) {
-  return String(n || "PLAYER").replace(/[^\w \-]/g, "").slice(0, 16) || "PLAYER";
+  return String(n || "PLAYER").trim()
+    .replace(/[^\w \-]/g, "").slice(0, 16) || "PLAYER";
 }
-/* unique online nickname: one name = one UID, server-enforced.
-   Account username wins; guests keep their chosen name unless
-   taken, then a UID suffix makes it unique. Never plain PLAYER. */
+/* ---------- unique nicknames (v2.9.0, owner order) ----------
+   Atomic registry store.names[lowercase] = uid (single-threaded
+   check+claim, case-insensitive, trimmed, 3-16 letters/numbers/
+   underscore). Deleted account names stay in
+   store.reservedNames for 90 days, then freed lazily.
+   Guest default GrenytePlayer -> GrenytePlayer2, 3, ... */
+const NAME_TAKEN_MSG = "This nickname is not available";
+/* login usernames being registered right now (async hash
+   window); nickname registry is separate, new accounts
+   start with nickname null */
+const pendingUsernames = new Set();
+const NAME_RESERVE_MS = 90 * 24 * 3600 * 1000;
+function normalizeNickname(n) {
+  const s = String(n || "").trim();
+  return /^[A-Za-z0-9_]{3,16}$/.test(s) ? s : null;
+}
+function reservedNames() {
+  if (!store.reservedNames ||
+      typeof store.reservedNames !== "object" ||
+      Array.isArray(store.reservedNames))
+    store.reservedNames = {};
+  return store.reservedNames;
+}
+function nameTaken(name, uid) {
+  const key = String(name || "").trim().toLowerCase();
+  if (!key) return false;
+  const owner = store.names[key];
+  if (owner && owner !== uid) return true;
+  const reserved = reservedNames()[key];
+  if (reserved) {
+    if (reserved.until && reserved.until <= now()) {
+      delete store.reservedNames[key]; saveStore();
+    } else if (reserved.uid !== uid) return true;
+  }
+  return false;
+}
+function defaultGuestName(uid) {
+  for (const k of Object.keys(store.names))
+    if (store.names[k] === uid)
+      return (store.players[uid] || {}).name || k;
+  if (!nameTaken("GrenytePlayer", uid)) return "GrenytePlayer";
+  for (let n = 2; ; n++) {
+    const cand = "GrenytePlayer" + n;
+    if (!nameTaken(cand, uid)) return cand;
+  }
+}
+/* Boot-time name: never fails. Default/empty -> unique guest
+   default; explicit taken name -> UID suffix (profile change
+   via set_name rejects instead, see tryClaimName). */
 function uniqueName(desired, uid) {
-  let base = cleanName(desired).replace(/\s+/g, "_");
-  if (!base || base.toUpperCase() === "PLAYER")
-    base = "PLAYER_" + String(uid).slice(-4);
-  const owner = store.names[base.toLowerCase()];
-  if (!owner || owner === uid) return base;
+  const raw = String(desired || "").trim();
+  if (!raw || /^(player|grenyteplayer)$/i.test(raw))
+    return defaultGuestName(uid);
+  let base = cleanName(raw).replace(/\s+/g, "_");
+  if (!nameTaken(base, uid)) return base;
   let cand = base.slice(0, 11) + "_" + String(uid).slice(-4);
   let n = 2;
-  while (store.names[cand.toLowerCase()] &&
-         store.names[cand.toLowerCase()] !== uid) {
+  while (nameTaken(cand, uid)) {
     cand = base.slice(0, 9) + "_" + String(uid).slice(-4) + n;
     n++;
   }
@@ -175,7 +262,113 @@ function claimName(name, uid) {
     if (store.names[k] === uid && k !== name.toLowerCase())
       delete store.names[k];
   store.names[name.toLowerCase()] = uid;
+  const reserved = reservedNames()[name.toLowerCase()];
+  if (reserved && reserved.uid === uid)
+    delete store.reservedNames[name.toLowerCase()];
 }
+/* Strict claim for account creation / profile change / admin
+   rename: invalid or taken -> error, old name freed on success
+   (claimName drops the uid's previous registry entry). */
+function tryClaimName(name, uid) {
+  const clean = normalizeNickname(name);
+  if (!clean)
+    return { ok: false, code: "invalid_name",
+      msg: "Name must be 3-16 letters, numbers or underscore" };
+  if (nameTaken(clean, uid))
+    return { ok: false, code: "name_taken", msg: NAME_TAKEN_MSG };
+  claimName(clean, uid);
+  saveStore();
+  return { ok: true, name: clean };
+}
+function nicknameAvailability(name, uid) {
+  const want = normalizeNickname(name);
+  if (!want)
+    return { name: String(name || "").trim(), available: false,
+      reason: "invalid", code: "invalid_name",
+      msg: "Name must be 3-16 letters, numbers or underscore" };
+  if (nameTaken(want, uid || null))
+    return { name: want, available: false, reason: "taken",
+      code: "name_taken", msg: NAME_TAKEN_MSG };
+  return { name: want, available: true, reason: "available",
+    code: null, msg: "" };
+}
+const nameCheckHits = new Map();
+function nameCheckRateOk(req) {
+  const ip = String((req.socket &&
+    req.socket.remoteAddress) || "?");
+  const t = now();
+  const arr = (nameCheckHits.get(ip) || [])
+    .filter((x) => t - x < 60000);
+  if (arr.length >= 120) { nameCheckHits.set(ip, arr); return false; }
+  arr.push(t); nameCheckHits.set(ip, arr);
+  if (nameCheckHits.size > 5000) nameCheckHits.clear();
+  return true;
+}
+function reserveDeletedNames(uid, names) {
+  const reserved = reservedNames();
+  for (const name of names) {
+    if (!name) continue;
+    reserved[String(name).trim().toLowerCase()] =
+      { name: String(name).trim(), uid,
+        until: now() + NAME_RESERVE_MS };
+  }
+  for (const k of Object.keys(store.names))
+    if (store.names[k] === uid) delete store.names[k];
+  saveStore();
+}
+/* Migration: existing duplicates keep first in creation order,
+   later duplicates get a numeric suffix (login username never
+   changes, only nickname). Registry rebuilt from canonical
+   names; reserved (deleted) names stay reserved. */
+(function migrateNicknames() {
+  const entries = [];
+  const seenUid = new Set();
+  for (const acc of Object.values(store.accounts || {})) {
+    if (!acc || !acc.uid) continue;
+    seenUid.add(acc.uid);
+    const mirror = (store.players[acc.uid] || {}).name;
+    const nick = acc.name ||
+      (mirror && mirror !== acc.username ? mirror : null);
+    if (!nick) continue; /* no nickname yet: stays null */
+    entries.push({ uid: acc.uid, acc, name: nick,
+      at: acc.created ||
+        (store.players[acc.uid] || {}).firstSeen || 0 });
+  }
+  for (const uid of Object.keys(store.players || {})) {
+    if (seenUid.has(uid)) continue;
+    const p = store.players[uid];
+    if (p && p.name)
+      entries.push({ uid, acc: null, name: p.name,
+        at: p.firstSeen || p.seen || 0 });
+  }
+  entries.sort((a, b) => (a.at - b.at) ||
+    String(a.uid).localeCompare(String(b.uid)));
+  store.names = {};
+  let renamed = 0;
+  for (const e of entries) {
+    let base = String(e.name || "").trim()
+      .replace(/\s+/g, "_").replace(/[^A-Za-z0-9_]/g, "")
+      .slice(0, 16);
+    if (base.length < 3) base = "GrenytePlayer";
+    let final = base;
+    if (nameTaken(final, e.uid)) {
+      let n = 2;
+      do {
+        const suffix = String(n++);
+        final = base.slice(0, 16 - suffix.length) + suffix;
+      } while (nameTaken(final, e.uid));
+      renamed++;
+    }
+    store.names[final.toLowerCase()] = e.uid;
+    if (e.acc) e.acc.name = final;
+    if (store.players[e.uid]) store.players[e.uid].name = final;
+  }
+  if (renamed)
+    adminLog("info", "nickname migration: " + renamed +
+      " duplicate names suffixed, registry " +
+      Object.keys(store.names).length + " names");
+  saveStore();
+})();
 /* ---------- per-player history (v2.3, persisted in store) ----------
    Events: account_created, login, logout, cloud_sync (throttled),
    match_started, match_finished, name_changed, password_changed,
@@ -230,6 +423,96 @@ function newUid() {
   } while (store.players[uid] || store.uidAccount[uid]);
   return uid;
 }
+/* ---------- sequential gaming UID (v2.9.0, owner order) ----------
+   Public 8-digit UID: 11111111, 11111112, ... Server is source
+   of truth (client random Friend ID is not). Internal uid /
+   Firebase UID unchanged. Counter persisted in
+   store.gamingUidCounter (next number); index
+   store.gamingUids[gaming_uid] = internal uid is kept even
+   after account delete, so a deleted UID is never reused.
+   Allocation is synchronous (single-threaded) + saveStore, so
+   parallel signups cannot duplicate. Existing accounts get
+   UIDs in creation order on boot if missing. */
+const GAMING_UID_START = 11111111;
+function gamingUidIndex() {
+  if (!store.gamingUids || typeof store.gamingUids !== "object" ||
+      Array.isArray(store.gamingUids))
+    store.gamingUids = {};
+  return store.gamingUids;
+}
+function validGamingUid(v) {
+  return typeof v === "string" && /^[0-9]{8}$/.test(v) &&
+    Number(v) >= GAMING_UID_START;
+}
+function gamingUidOf(uid) {
+  const user = uid ? store.uidAccount[uid] : null;
+  const acc = user ? store.accounts[user] : null;
+  if (acc && validGamingUid(acc.gaming_uid))
+    return acc.gaming_uid;
+  const p = store.players[uid];
+  return (p && validGamingUid(p.gaming_uid)) ? p.gaming_uid : null;
+}
+function ensureGamingUid(acc) {
+  if (!acc || !acc.uid) return null;
+  const index = gamingUidIndex();
+  if (validGamingUid(acc.gaming_uid) &&
+      (!index[acc.gaming_uid] ||
+        index[acc.gaming_uid] === acc.uid)) {
+    index[acc.gaming_uid] = acc.uid;
+    if (store.players[acc.uid])
+      store.players[acc.uid].gaming_uid = acc.gaming_uid;
+    return acc.gaming_uid;
+  }
+  let n = Math.max(GAMING_UID_START,
+    Math.floor(Number(store.gamingUidCounter)) || GAMING_UID_START);
+  while (index[String(n)]) n++;
+  acc.gaming_uid = String(n);
+  index[acc.gaming_uid] = acc.uid;
+  store.gamingUidCounter = n + 1;
+  if (store.players[acc.uid])
+    store.players[acc.uid].gaming_uid = acc.gaming_uid;
+  saveStore();
+  return acc.gaming_uid;
+}
+(function migrateGamingUids() {
+  const index = gamingUidIndex();
+  let highest = GAMING_UID_START - 1;
+  const accounts = Object.values(store.accounts || {})
+    .filter((a) => a && a.uid);
+  for (const acc of accounts) {
+    if (validGamingUid(acc.gaming_uid) &&
+        (!index[acc.gaming_uid] ||
+          index[acc.gaming_uid] === acc.uid)) {
+      index[acc.gaming_uid] = acc.uid;
+      highest = Math.max(highest, Number(acc.gaming_uid));
+      if (store.players[acc.uid])
+        store.players[acc.uid].gaming_uid = acc.gaming_uid;
+    }
+  }
+  for (const g of Object.keys(index))
+    if (validGamingUid(g))
+      highest = Math.max(highest, Number(g));
+  store.gamingUidCounter = Math.max(
+    Math.floor(Number(store.gamingUidCounter)) || 0,
+    highest + 1, GAMING_UID_START);
+  const missing = accounts
+    .filter((a) => !validGamingUid(a.gaming_uid) ||
+      (index[a.gaming_uid] && index[a.gaming_uid] !== a.uid))
+    .sort((a, b) => {
+      const ta = a.created ||
+        (store.players[a.uid] || {}).firstSeen || 0;
+      const tb = b.created ||
+        (store.players[b.uid] || {}).firstSeen || 0;
+      return (ta - tb) ||
+        String(a.username).localeCompare(String(b.username));
+    });
+  for (const acc of missing) ensureGamingUid(acc);
+  if (missing.length)
+    adminLog("info", "gaming UID migration: assigned " +
+      missing.length + " existing accounts, next " +
+      store.gamingUidCounter);
+  saveStore();
+})();
 /* map field may arrive as "mode|map" (v1-server-compatible encoding
    the client uses so mode+map survive any server version) */
 function parseMapMode(m, room) {
@@ -242,7 +525,18 @@ function parseMapMode(m, room) {
   }
   if (!MAPS.includes(map)) map = "last";
   if (!MODES.includes(mode)) mode = "classic";
-  return { map, mode };
+  /* Ranked asal protocol flag hai, sirf Classic par. Map Select ka
+     Ranked/Unranked toggle yahin se aata hai; TDM/Quick/Longshot
+     hamesha unranked. Purana client flag na bheje to room ka purana
+     flag, warna unranked (classic ko ranked maan-na band). */
+  let ranked = false;
+  if (mode === "classic") {
+    if (m && m.ranked !== undefined)
+      ranked = m.ranked === true || m.ranked === 1 ||
+        m.ranked === "true" || m.ranked === "ranked";
+    else if (room) ranked = !!room.ranked;
+  }
+  return { map, mode, ranked };
 }
 function migrateLegacyId(legacyId, uid) {
   if (!legacyId || legacyId === uid || !store.players[legacyId]) return;
@@ -301,13 +595,20 @@ function notifyFriendsOf(playerId) {
 function roomView(room) {
   return {
     t: "room_state", code: room.code, hostId: room.hostId,
-    map: room.map, mode: room.mode, started: room.started,
+    kind: room.kind || "party",
+    capacity: room.kind === "match" ? modeCapacity(room.mode) : 4,
+    map: room.map, mode: room.mode, ranked: !!room.ranked,
+    phase: room.phase || (room.started ? "match" : "lobby"),
+    tdmScore: room.tdmScore || { blue: 0, red: 0 },
+    tdmTarget: TDM_TARGET, tdmTimeLeft: tdmTimeLeft(room), started: room.started,
     seed: room.seed, startAt: room.startAt, serverTime: now(),
     players: [...room.players.values()].map((p) => ({
       id: p.id, name: p.name, ready: p.ready, alive: p.alive,
       hp: Math.round(p.hp), knocked: !!p.knocked,
       host: p.id === room.hostId, team: p.team || "blue",
-      online: clients.has(p.id), kills: p.kills, deaths: p.deaths || 0
+      squad: p.squad || 0, avatar: (store.avatars || {})[p.id] || "",
+      online: clients.has(p.id), kills: p.kills, deaths: p.deaths || 0,
+      placement: p.placement || null
     }))
   };
 }
@@ -315,17 +616,152 @@ function broadcastRoom(room, obj, exceptId) {
   room.players.forEach((p) => {
     if (p.id !== exceptId) send(clients.get(p.id), obj);
   });
+  if (room.spectators) room.spectators.forEach((uid) => {
+    if (uid !== exceptId && !room.players.has(uid))
+      send(clients.get(uid), obj);
+  });
 }
 function roomAlive(room) {
   let n = 0;
   room.players.forEach((p) => { if (p.alive) n++; });
   return n;
 }
+/* ---------- modes / phase / zone (server-authoritative) ---------- */
+const TDM_CAPACITY = 8;      /* 4v4 */
+const TDM_TARGET = 40;       /* first to 40 kills (owner 29 Dec) */
+const TDM_DURATION_SEC = 600; /* 10 minute max */
+function tdmTimeLeft(room){ if(!room||room.mode!=="tdm"||!room.startedAt) return TDM_DURATION_SEC; return Math.max(0, TDM_DURATION_SEC - Math.floor((now()-room.startedAt)/1000)); }
+function armTdmTimer(room){ if(room.mode!=="tdm") return; if(room.tdmTimer) clearTimeout(room.tdmTimer); room.tdmTimer=setTimeout(()=>{ if(room.phase==="finished"||!room.started) return; const b=room.tdmScore.blue, r=room.tdmScore.red; finishTdm(room, b===r?"draw":(b>r?"blue":"red")); }, Math.max(0, tdmTimeLeft(room))*1000); if(room.tdmTimer.unref) room.tdmTimer.unref(); }
+function modeCapacity(mode) {
+  return mode === "tdm" ? TDM_CAPACITY : MATCH_CAPACITY_LATE;
+}
+const MATCH_CAPACITY_LATE = 100;
+function poolKey(mode, ranked, map) {
+  return mode + "|" + (ranked ? "ranked" : "unranked") + "|" + map;
+}
+function initRoom(room) {
+  if (room.ranked === undefined) room.ranked = false;
+  if (!room.phase) room.phase = room.started ? "match" : "lobby";
+  if (!room.tdmScore) room.tdmScore = { blue: 0, red: 0 };
+  if (room.tdmTarget === undefined) room.tdmTarget = TDM_TARGET;
+  if (!room.groups) room.groups = [];
+  if (!room.spectators) room.spectators = new Set();
+  return room;
+}
+function setPhase(room, phase) {
+  if (room.phase === phase) return;
+  room.phase = phase;
+  room.phaseAt = now();
+  broadcastRoom(room, { t: "phase", code: room.code, phase,
+    mode: room.mode, ranked: !!room.ranked, serverTime: now(),
+    spawn_left_sec: room.spawnJoinUntil
+      ? Math.max(0, Math.round((room.spawnJoinUntil - now()) / 1000))
+      : 0 });
+  broadcastRoom(room, roomView(room));
+}
+/* Zone schedule client zone_system.gd jaisa hi, par faisla server
+   ka: centers seed se server banata hai, har 2s broadcast, client
+   sirf dikhata hai. Quick = chhota start circle + aadha samay. */
+const ZONE_RADII = [950, 620, 410, 270, 170, 100, 55, 18];
+const ZONE_WAITS = [205, 140, 115, 95, 75, 55, 40, 25];
+const ZONE_SHRINKS = [170, 145, 120, 100, 80, 60, 45, 30];
+const ZONE_DAMAGE = [2, 4, 7, 11, 17, 25, 38, 55];
+function zonePlan(room) {
+  if (room.zonePlan) return room.zonePlan;
+  let a = (room.seed || 1) >>> 0;
+  const rnd = () => {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const quick = room.mode === "quick";
+  let center = { x: 0, z: 0 };
+  let radius = quick ? 950 : 1550;
+  const steps = [];
+  for (let i = 0; i < 8; i++) {
+    const nr = quick ? Math.round(ZONE_RADII[i] * 0.7) : ZONE_RADII[i];
+    const maxOff = Math.max(0, radius - nr) * 0.85;
+    const ang = rnd() * Math.PI * 2;
+    const off = Math.sqrt(rnd()) * maxOff;
+    const nc = { x: center.x + Math.cos(ang) * off,
+      z: center.z + Math.sin(ang) * off };
+    steps.push({ from: center, fromR: radius, to: nc, toR: nr });
+    center = nc; radius = nr;
+  }
+  room.zonePlan = steps;
+  return steps;
+}
+function zoneStateAt(room, at) {
+  if (!room || room.mode === "tdm" || !room.zoneStartAt) return null;
+  const gc = gameConfig().zone || {};
+  const scale = (room.mode === "quick" ? 0.5 : 1) *
+    (Number(gc.time_scale) > 0 ? Number(gc.time_scale) : 1);
+  const dmgScale = Number(gc.damage_scale) > 0
+    ? Number(gc.damage_scale) : 1;
+  let elapsed = ((at || now()) - room.zoneStartAt) / 1000;
+  const steps = zonePlan(room);
+  if (elapsed < 0) {
+    const st = steps[0];
+    return { x: st.from.x, z: st.from.z, r: st.fromR,
+      tx: st.to.x, tz: st.to.z, tr: st.toR, phase: 0,
+      mode: "wait", t: Math.round(-elapsed + ZONE_WAITS[0] / scale),
+      dps: ZONE_DAMAGE[0] * dmgScale };
+  }
+  for (let i = 0; i < 8; i++) {
+    const wait = ZONE_WAITS[i] / scale;
+    const shrink = ZONE_SHRINKS[i] / scale;
+    const st = steps[i];
+    if (elapsed < wait) return { x: st.from.x, z: st.from.z,
+      r: st.fromR, tx: st.to.x, tz: st.to.z, tr: st.toR,
+      phase: i, mode: "wait", t: Math.round(wait - elapsed),
+      dps: ZONE_DAMAGE[i] * dmgScale };
+    elapsed -= wait;
+    if (elapsed < shrink) {
+      const k = elapsed / shrink;
+      return { x: st.from.x + (st.to.x - st.from.x) * k,
+        z: st.from.z + (st.to.z - st.from.z) * k,
+        r: st.fromR + (st.toR - st.fromR) * k,
+        tx: st.to.x, tz: st.to.z, tr: st.toR, phase: i,
+        mode: "shrink", t: Math.round(shrink - elapsed),
+        dps: ZONE_DAMAGE[i] * dmgScale };
+    }
+    elapsed -= shrink;
+  }
+  const last = steps[7];
+  return { x: last.to.x, z: last.to.z, r: last.toR,
+    tx: last.to.x, tz: last.to.z, tr: last.toR, phase: 8,
+    mode: "done", t: 0, dps: ZONE_DAMAGE[7] * dmgScale };
+}
+function broadcastZone(room) {
+  const z = zoneStateAt(room);
+  if (z) broadcastRoom(room, { t: "zone", zone: z,
+    serverTime: now(), phase: room.phase });
+}
+function finishTdm(room, team) {
+  if (room.phase === "finished") return;
+  room.winnerTeam = team;
+  room.finishedAt = now();
+  room.players.forEach((p) => {
+    p.placement = team === "draw" ? 2 : (p.team === team ? 1 : 2);
+  });
+  const winP = [...room.players.values()]
+    .find((p) => p.team === team);
+  setPhase(room, "finished");
+  broadcastRoom(room, { t: "winner", mode: "tdm", team,
+    id: winP ? winP.id : null, name: winP ? winP.name : team,
+    kills: winP ? winP.kills : 0, placement: 1,
+    tdmScore: room.tdmScore, tdmTarget: TDM_TARGET, tdmTimeLeft: tdmTimeLeft(room) });
+  broadcastRoom(room, roomView(room));
+  adminLog("info", "room " + room.code + " TDM finished " +
+    team + " " + room.tdmScore.blue + "-" + room.tdmScore.red);
+}
 /* ---------- authoritative damage / knock / death ---------- */
 function teammatesUp(room, victim) {
   let n = 0;
   room.players.forEach((p) => {
-    if (p.id !== victim.id && p.alive && !p.knocked) n++;
+    if (p.id !== victim.id && p.alive && !p.knocked &&
+        (victim.squad === undefined || p.squad === victim.squad)) n++;
   });
   return n + (victim.botSquadAlive || 0);
 }
@@ -337,16 +773,35 @@ function broadcastDamage(room, victim, extra) {
     alive: victim.alive
   }, extra || {}));
 }
+function matchCelebrating(room) {
+  /* Jeet pakki (TDM finished / Classic winner): 30s celebration
+     me koi damage/death nahi (owner 29 Dec). */
+  return room.phase === "finished" || !!room.winnerId;
+}
 function killPlayer(room, victim, killer, cause, weapon) {
-  if (!victim.alive) return;
+  if (!victim.alive || matchCelebrating(room)) return;
   victim.alive = false; victim.knocked = false;
   victim.hp = 0; victim.bleed = 0;
   victim.deaths = (victim.deaths || 0) + 1;
   if (killer && killer.id !== victim.id) killer.kills++;
-  if (room.mode === "tdm") {
-    /* party plays blue; a real player's death is a red point on
-       every phone (bot points stay local to each phone) */
-    room.tdmScore.red++;
+  { const vs = statsOf(victim.id); vs.deaths++;
+    saveStore(); }
+  const aliveLeft = roomAlive(room);
+  /* Placement protocol me asal: BR me mare par kam-se-kam
+     placement = bache asli player + 1 (bot samet asal placement
+     client result me isse bada ho sakta hai, chhota nahi).
+     TDM me placement team result se (1 jeet / 2 haar). */
+  let placement = room.mode === "tdm" ? 2 : null;
+  if (room.mode !== "tdm") {
+    placement = aliveLeft + 1;
+    victim.minPlacement = placement;
+    if (!victim.placement) victim.placement = placement;
+  }
+  if (room.mode === "tdm" && room.phase !== "finished") {
+    /* Blue mare = red point, red mare = blue point. Bot ke haath
+       mare (killer null) tab bhi victim ki team haarti hai. */
+    if (victim.team === "red") room.tdmScore.blue++;
+    else room.tdmScore.red++;
   }
   broadcastRoom(room, {
     t: "player_died", id: victim.id, name: victim.name,
@@ -354,33 +809,54 @@ function killPlayer(room, victim, killer, cause, weapon) {
     killerName: killer ? killer.name : (victim.lastAttackerName ||
       cause || "ZONE"),
     cause: cause || "shot", weapon: weapon || "",
-    alive: roomAlive(room), mode: room.mode,
-    tdmScore: room.tdmScore
+    alive: aliveLeft, placement, mode: room.mode,
+    ranked: !!room.ranked, team: victim.team || null,
+    tdmScore: room.tdmScore, tdmTarget: TDM_TARGET, tdmTimeLeft: tdmTimeLeft(room)
   });
   broadcastRoom(room, roomView(room));
+  if (room.mode === "tdm" && room.started &&
+      room.phase !== "finished" &&
+      (room.tdmScore.blue >= TDM_TARGET ||
+       room.tdmScore.red >= TDM_TARGET)) {
+    finishTdm(room,
+      room.tdmScore.blue >= TDM_TARGET ? "blue" : "red");
+  }
   if (room.started && room.mode !== "tdm") {
-    const aliveLeft = roomAlive(room);
     recordHistoryUid(victim.id, "match_finished",
       room.mode + " " + room.map + " room " + room.code +
       " placement~" + (aliveLeft + 1) + " kills " + (victim.kills || 0) +
       " cause " + (cause || "shot"));
-    if (aliveLeft === 1) {
-      room.players.forEach((p) => {
-        if (p.alive) recordHistoryUid(p.id, "match_finished",
-          room.mode + " " + room.map + " room " + room.code +
-          " winner kills " + (p.kills || 0));
+    if (aliveLeft === 1 && !room.winnerId) {
+      room.players.forEach((pp) => {
+        if (pp.alive) {
+          room.winnerId = pp.id;
+          pp.placement = 1;
+          recordHistoryUid(pp.id, "match_finished",
+            room.mode + " " + room.map + " room " + room.code +
+            " winner kills " + (pp.kills || 0));
+          broadcastRoom(room, { t: "winner", mode: room.mode,
+            ranked: !!room.ranked, id: pp.id, name: pp.name,
+            kills: pp.kills || 0, placement: 1,
+            alive: 1 });
+        }
       });
+      broadcastRoom(room, roomView(room));
     }
   }
   adminLog("info", "room " + room.code + " " + victim.name + " died (" +
     (cause || "shot") + " by " + (killer ? killer.name : "zone") +
-    ") alive " + roomAlive(room));
+    ") alive " + aliveLeft +
+    (room.mode === "tdm"
+      ? " tdm " + room.tdmScore.blue + "-" + room.tdmScore.red : ""));
 }
 function applyDamage(room, victim, dmg, killer, cause, weapon, head, fromPos) {
-  if (!room.started || !victim.alive) return;
+  if (!room.started || !victim.alive || matchCelebrating(room)) return;
   dmg = Math.max(0, Math.min(200, Number(dmg) || 0));
   if (dmg <= 0) return;
   if (killer && killer.id !== victim.id) {
+    killer.damageDealt = (killer.damageDealt || 0) +
+      Math.min(dmg, Math.max(victim.hp, 0) +
+        (victim.knocked ? (victim.bleed || 0) : 0));
     victim.lastHitBy = killer.id;
     victim.lastHitAt = now();
     victim.lastAttackerName = killer.name;
@@ -420,9 +896,26 @@ function applyDamage(room, victim, dmg, killer, cause, weapon, head, fromPos) {
 }
 /* bleed-out tick: knocked players die on the server clock, the
    same moment on every phone */
+let _zoneTick = 0;
 setInterval(() => {
+  _zoneTick++;
   rooms.forEach((room) => {
     if (!room.started) return;
+    /* Phase asal tracking: spawn_island -> plane -> match.
+       Admin spawn count yahi phase gin-ta hai. */
+    if (room.phase === "spawn_island" &&
+        now() >= (room.spawnJoinUntil || 0)) {
+      setPhase(room, "plane");
+      broadcastZone(room);
+    } else if (room.phase === "plane" &&
+        now() >= (room.zoneStartAt || 0) + 45000) {
+      setPhase(room, "match");
+    }
+    if (_zoneTick % 4 === 0 && room.mode !== "tdm" &&
+        room.phase !== "finished" && room.zoneStartAt &&
+        now() >= room.zoneStartAt - 1000)
+      broadcastZone(room);
+    if (matchCelebrating(room)) return;
     room.players.forEach((p) => {
       if (!p.alive || !p.knocked) return;
       const rescuePossible = teammatesUp(room, p) > 0;
@@ -446,6 +939,9 @@ function leaveRoom(conn, silent) {
     room.players.delete(conn.playerId);
   }
   if (room.players.size === 0) { rooms.delete(room.code);
+    if (room.kind === "match" && !room.started &&
+        typeof poolPlayerLeft === "function")
+      poolPlayerLeft(room);
     adminLog("info", "room " + room.code + " ended (empty)"); return; }
   if (room.hostId === conn.playerId) {
     room.hostId = room.players.keys().next().value;
@@ -455,6 +951,9 @@ function leaveRoom(conn, silent) {
     });
   }
   broadcastRoom(room, roomView(room));
+  if (room.kind === "match" && !room.started &&
+      typeof poolPlayerLeft === "function")
+    poolPlayerLeft(room);
 }
 function joinRoom(conn, room) {
   if (conn.room && conn.room !== room) leaveRoom(conn, true);
@@ -463,9 +962,11 @@ function joinRoom(conn, room) {
   if (!p) {
     p = {
       id: conn.playerId, name: conn.name, ready: false,
-      alive: !room.started, hp: 100, kills: 0, deaths: 0,
+      alive: !room.started, hp: 200, kills: 0, deaths: 0,
       knocked: false, bleed: 0, team: "blue", botSquadAlive: 0,
       x: 0, y: 0, z: 0, hasPos: false, lastHitBy: null,
+      damageDealt: 0, placement: null, minPlacement: null,
+      lastZoneDamageAt: 0,
       lastHitAt: 0, lastAttackerName: "", graceTimer: null, lobby: false
     };
     room.players.set(conn.playerId, p);
@@ -479,11 +980,16 @@ function matchResumedMsg(room, me) {
   return {
     t: "match_resumed", code: room.code, map: room.map, mode: room.mode,
     seed: room.seed, startAt: room.startAt, hostId: room.hostId,
+    ranked: !!room.ranked, phase: room.phase || "match",
+    capacity: modeCapacity(room.mode),
+    zone: zoneStateAt(room),
     serverTime: now(), tdmScore: room.tdmScore,
+    tdmTarget: TDM_TARGET, tdmTimeLeft: tdmTimeLeft(room),
     myHp: Math.round(me.hp), myKnocked: !!me.knocked, myAlive: me.alive,
     players: [...room.players.values()].map((p) => ({
       id: p.id, name: p.name, hp: Math.round(p.hp),
       knocked: !!p.knocked, alive: p.alive, kills: p.kills,
+      squad: p.squad || 0, placement: p.placement || null,
       team: p.team || "blue", online: clients.has(p.id)
     }))
   };
@@ -505,7 +1011,9 @@ function cleanUsername(u) {
 function cloudInfo(acc) {
   return acc ? {
     hasSave: !!acc.save, rev: acc.saveRev || 0,
-    updatedAt: acc.saveAt || 0
+    updatedAt: acc.saveAt || 0,
+    uid: acc.uid, gaming_uid: ensureGamingUid(acc),
+    nickname: acc.name || null
   } : null;
 }
 function makeSession(acc) {
@@ -583,7 +1091,7 @@ async function handleReset(conn,m){
   acc.pass=await hashPassword(next,acc.salt);
   acc.resetHash=null; acc.sessions={};
   const session=makeSession(acc); conn.account=acc.username.toLowerCase(); noteLogin(acc,"password_reset"); saveStore(); authOk("reset_password",acc.uid);
-  send(conn,{t:"auth_ok",action:"reset_password",username:acc.username,uid:acc.uid,session,cloud:cloudInfo(acc)});
+  send(conn,{t:"auth_ok",action:"reset_password",username:acc.username,uid:acc.uid,gaming_uid:ensureGamingUid(acc),nickname:acc.name||null,session,cloud:cloudInfo(acc)});
 }
 async function handleGoogle(conn,m){
   const clientId=process.env.GOOGLE_CLIENT_ID;
@@ -600,20 +1108,28 @@ async function handleGoogle(conn,m){
     let base=(email?email.split("@")[0]:"player").replace(/[^A-Za-z0-9_]/g,"").slice(0,12)||"player";
     if(base.length<3)base="player"+base;
     let username=base,n=1;
-    while(store.accounts[username.toLowerCase()]){username=(base.slice(0,13)+n);n++;}
-    const uid=newUid(); const salt=crypto.randomBytes(16).toString("hex");
-    acc={username,uid,name:username,salt,pass:await hashPassword(crypto.randomBytes(24).toString("hex"),salt),
+    while(store.accounts[username.toLowerCase()]||pendingUsernames.has(username.toLowerCase())){username=(base.slice(0,13)+n);n++;}
+    const uid=newUid();
+    pendingUsernames.add(username.toLowerCase());
+    const salt=crypto.randomBytes(16).toString("hex");
+    acc={username,uid,name:null,salt,pass:await hashPassword(crypto.randomBytes(24).toString("hex"),salt),
       email,googleSub:info.sub,created:now(),save:null,saveRev:0,saveAt:0,sessions:{}};
     store.accounts[username.toLowerCase()]=acc; store.uidAccount[uid]=username.toLowerCase();
-    claimName(username,uid);
+    pendingUsernames.delete(username.toLowerCase());
     if(!store.players[uid])store.players[uid]={name:acc.name,seen:now(),firstSeen:now()};
+    ensureGamingUid(acc);
     recordHistory(acc,"account_created","google");
     googleNew=true;
   } else { acc.googleSub=info.sub; if(email&&!acc.email)acc.email=email; }
+  const gBan=banInfo(acc.uid);
+  if(gBan){authFail("google: banned uid "+acc.uid);send(conn,{t:"auth_error",code:"banned",msg:banMessage(gBan)});return;}
+  const gSusp=suspendInfo(acc.uid);
+  if(gSusp){authFail("google: suspended uid "+acc.uid);send(conn,Object.assign({t:"auth_error",code:"suspended"},suspendFields(gSusp)));return;}
+  if(googleNew)grantWelcomeReward(acc.uid);
   const session=makeSession(acc); conn.account=acc.username.toLowerCase();
   noteLogin(acc,"google"); saveStore();
   if(googleNew)adminCounters.registrations++; authOk("google",acc.uid);
-  send(conn,{t:"auth_ok",action:"google",username:acc.username,uid:acc.uid,session,cloud:cloudInfo(acc)});
+  send(conn,{t:"auth_ok",action:"google",username:acc.username,uid:acc.uid,gaming_uid:ensureGamingUid(acc),nickname:acc.name||null,session,cloud:cloudInfo(acc),suspended:false,suspend_until:null,suspend_reason:""});
 }
 async function handleAuth(conn, m) {
   if (!authRateOk(conn)) {
@@ -631,10 +1147,10 @@ async function handleAuth(conn, m) {
   }
   const key = username.toLowerCase();
   if (m.t === "auth_register") {
-    if (store.accounts[key]) {
+    if (store.accounts[key] || pendingUsernames.has(key)) {
       authFail("register: username taken");
-      send(conn, { t: "auth_error",
-        msg: "Username taken — login instead" });
+      send(conn, { t: "auth_error", code: "name_taken",
+        msg: NAME_TAKEN_MSG });
       return;
     }
     /* Claim this device's current UID (progress + friends carry
@@ -650,29 +1166,51 @@ async function handleAuth(conn, m) {
         uid = claimUid;
     }
     if (!uid) uid = newUid();
+    const regBan = banInfo(uid);
+    if (regBan) {
+      authFail("register: banned uid " + uid);
+      send(conn, { t: "auth_error", code: "banned",
+        msg: banMessage(regBan) });
+      return;
+    }
+    const regSusp = suspendInfo(uid);
+    if (regSusp) {
+      authFail("register: suspended uid " + uid);
+      send(conn, Object.assign({ t: "auth_error",
+        code: "suspended" }, suspendFields(regSusp)));
+      return;
+    }
+    /* reserve login username synchronously before async hash;
+       nickname stays null until set_name (owner flow) */
+    pendingUsernames.add(key);
     const salt = crypto.randomBytes(16).toString("hex");
     const pass = await hashPassword(password, salt);
     const acc = {
-      username, uid, name: username, salt, pass,
+      username, uid, name: null, salt, pass,
       email: cleanEmail(m.email) || null, googleSub: null,
       created: now(), save: null, saveRev: 0, saveAt: 0, sessions: {}
     };
     store.accounts[key] = acc;
     store.uidAccount[uid] = key;
-    claimName(username, uid); /* account username is the nickname */
+    pendingUsernames.delete(key);
     if (!store.players[uid])
       store.players[uid] = { name: acc.name, seen: now(), firstSeen: now() };
     if (Array.isArray(store.players[uid].history) &&
         store.players[uid].history.length)
       acc.history = store.players[uid].history.slice(-HISTORY_CAP);
+    ensureGamingUid(acc);
     recordHistory(acc, "account_created", "password");
+    grantWelcomeReward(uid);
     const session = makeSession(acc);
     conn.account = key;
     noteLogin(acc, "register");
     saveStore();
     authOk("register", uid);
     send(conn, { t: "auth_ok", action: "register", username,
-      uid, session, cloud: cloudInfo(acc) });
+      uid, gaming_uid: ensureGamingUid(acc),
+      nickname: acc.name || null,
+      session, cloud: cloudInfo(acc),
+      suspended: false, suspend_until: null, suspend_reason: "" });
     return;
   }
   if (m.t === "auth_login") {
@@ -686,6 +1224,20 @@ async function handleAuth(conn, m) {
       authFail("login: wrong username or password");
       send(conn, { t: "auth_error",
         msg: "Wrong username or password" });
+      return;
+    }
+    const loginBan = banInfo(acc.uid);
+    if (loginBan) {
+      authFail("login: banned uid " + acc.uid);
+      send(conn, { t: "auth_error", code: "banned",
+        msg: banMessage(loginBan) });
+      return;
+    }
+    const loginSusp = suspendInfo(acc.uid);
+    if (loginSusp) {
+      authFail("login: suspended uid " + acc.uid);
+      send(conn, Object.assign({ t: "auth_error",
+        code: "suspended" }, suspendFields(loginSusp)));
       return;
     }
     /* bind this device's token so hello works on this phone */
@@ -702,8 +1254,11 @@ async function handleAuth(conn, m) {
     saveStore();
     authOk("login", acc.uid);
     send(conn, { t: "auth_ok", action: "login",
-      username: acc.username, uid: acc.uid, session,
-      cloud: cloudInfo(acc) });
+      username: acc.username, uid: acc.uid,
+      gaming_uid: ensureGamingUid(acc),
+      nickname: acc.name || null, session,
+      cloud: cloudInfo(acc),
+      suspended: false, suspend_until: null, suspend_reason: "" });
     return;
   }
   if (m.t === "auth_change_password") {
@@ -734,9 +1289,2182 @@ async function handleAuth(conn, m) {
     saveStore();
     authOk("change_password", acc.uid);
     send(conn, { t: "auth_ok", action: "change_password",
-      username: acc.username, uid: acc.uid, session,
+      username: acc.username, uid: acc.uid,
+      gaming_uid: ensureGamingUid(acc),
+      nickname: acc.name || null, session,
       cloud: cloudInfo(acc) });
   }
+}
+
+
+/* ============================================================
+   v2.7.0 (owner 28 Dec 2026, server list Section 3):
+   - Asli multiplayer matchmaking: 100 player match, squad 4-4,
+     party saath rehti hai, baaki jagah client bots se bharta hai.
+   - Loot/vehicle/horse/airdrop/grenade events server se sync,
+     loot pehla uthane wala hi lega (server decide karta hai).
+   - Store BUY coin/GRANITE balance se (payment setup SKIP hai,
+     owner order — GRANITE pack kharidari abhi nahi khulti).
+   - Missions / S Pass / profile stats server progress se,
+     claim ek hi baar (dobara claim/hack rok).
+   - Balance + owned items server par (dusre phone par milein).
+   - Leaderboard, friend search, spectate, avatar, FCM token.
+   ============================================================ */
+const MATCH_CAPACITY = 100;
+/* env override (tests): fixed initial pool wait in ms.
+   Production: game config matchmaking wait_min/max_sec. */
+const MATCH_WAIT_MS = process.env.MATCH_WAIT_MS
+  ? parseInt(process.env.MATCH_WAIT_MS, 10) : null;
+const MATCH_COLLECT_THRESHOLD = 50;
+const matchQueue = []; /* {uids:[], mode, map, at} party groups */
+const waitingMatches = new Map(); /* mode -> room */
+function v27Store() {
+  for (const k of ["progress", "stats", "claims", "owned", "balances",
+      "avatars", "fcmTokens", "lastMatch", "passState",
+      "equipped", "matchHistory", "directMessages"])
+    if (!store[k] || typeof store[k] !== "object" || Array.isArray(store[k]))
+      store[k] = {};
+}
+v27Store();
+function statsOf(uid) {
+  v27Store();
+  if (!store.stats[uid]) store.stats[uid] = {
+    matches: 0, wins: 0, kills: 0, deaths: 0, damage: 0, headshots: 0,
+    revives: 0, surviveMin: 0, squadMatches: 0, rifleKills: 0,
+    top10: 0, dmRounds: 0, logins: 0, xp: 0, level: 1, rankPoints: 0 };
+  return store.stats[uid];
+}
+function balanceOf(uid) {
+  v27Store();
+  if (!store.balances[uid])
+    store.balances[uid] = { coins: 0, granite: 0, init: false };
+  return store.balances[uid];
+}
+/* Real player = account or a player record that has connected.
+   Admin/redeem currency must never invent a balance for an
+   unknown uid (honest 404 instead). */
+function playerExists(uid) {
+  return !!uid && (!!accountByUid(uid) ||
+    !!(store.players && store.players[uid]));
+}
+/* Admin uid input: internal uid, or visible 8-digit gaming UID
+   resolved to the internal uid. Null when unknown/invalid. */
+function resolvePlayerUidInput(v) {
+  const raw = String(v || "").trim();
+  const uid = cleanUid(raw);
+  if (uid) return uid;
+  if (/^[0-9]{8}$/.test(raw)) {
+    const fromIndex = gamingUidIndex()[raw];
+    if (fromIndex && playerExists(fromIndex)) return fromIndex;
+    for (const id of allPlayerUids())
+      if (gamingUidOf(id) === raw) return id;
+  }
+  return null;
+}
+/* Non-mutating balance read for admin views (0s when absent). */
+function balanceView(uid) {
+  v27Store();
+  const bal = store.balances[uid] || {};
+  return { coins: Number(bal.coins) || 0,
+    granite: Number(bal.granite) || 0 };
+}
+/* Admin give/take/set + redeem credit: the ONE real balance is
+   store.balances[uid] {coins,granite} — never the legacy cloud
+   save blob, and no cloud save is needed. currency accepts
+   "coins" | "sCoins" | "granite" (granite == sCoins). */
+function currencyKey(currency) {
+  return (currency === "sCoins" || currency === "granite")
+    ? "granite" : "coins";
+}
+function adjustBalance(uid, currency, delta, setTo) {
+  const bal = balanceOf(uid);
+  const key = currencyKey(currency);
+  const cur = Number(bal[key]) || 0;
+  const next = (setTo !== null && setTo !== undefined)
+    ? Math.max(0, setTo) : Math.max(0, cur + delta);
+  bal[key] = next;
+  bal.init = true; /* server balance is authoritative now */
+  saveStore();
+  return { key, balance: next,
+    balances: { coins: Number(bal.coins) || 0,
+      granite: Number(bal.granite) || 0 } };
+}
+function ownedOf(uid) {
+  v27Store();
+  if (!store.owned[uid] || typeof store.owned[uid] !== "object")
+    store.owned[uid] = {};
+  return store.owned[uid];
+}
+function progressView(uid) {
+  const st = statsOf(uid), bal = balanceOf(uid);
+  const pass = passStateOf(uid);
+  return { stats: st, balance: { coins: bal.coins, granite: bal.granite },
+    owned: ownedOf(uid),
+    pass: { level: pass.level, sp: pass.sp, premium: !!pass.premium,
+      season_id: pass.season_id, claimed: passClaimedList(uid) },
+    pass_config: passConfig(),
+    game_config: publicGameConfig(),
+    gaming_uid: gamingUidOf(uid),
+    nickname: (accountByUid(uid) || {}).name ||
+      (store.players[uid] || {}).name || null,
+    daily_login: dailyLoginView(uid),
+    avatar: store.avatars[uid] || "",
+    equipped: (store.equipped || {})[uid] || {},
+    match_history: ((store.matchHistory || {})[uid] || []).slice(0, 30),
+    profile_likes: 4 + (((store.profileLikes || {})[uid]) || 0),
+    lastMatch: store.lastMatch[uid] || [] };
+}
+function sendProgress(conn) {
+  send(conn, Object.assign({ t: "progress" }, progressView(conn.playerId)));
+}
+function dayKey() { return new Date().toISOString().slice(0, 10); }
+function weekKey() {
+  const d = new Date(); const one = new Date(d.getFullYear(), 0, 1);
+  const wk = Math.ceil(((d - one) / 86400000 + one.getDay() + 1) / 7);
+  return d.getFullYear() + "-W" + wk;
+}
+/* Mission definitions — game ke missions.gd rows ka server mirror.
+   Progress asal stats se; reward server deta hai, claim ek baar. */
+const MISSIONS = [
+  { id: "daily_0", period: "day", stat: "matchesDay", target: 1, reward: { coins: 0 } },
+  { id: "daily_1", period: "day", stat: "damageDay", target: 1000, reward: { xp: 0 } },
+  { id: "daily_2", period: "day", stat: "killsDay", target: 5, reward: { coins: 0 } },
+  { id: "daily_3", period: "day", stat: "surviveDay", target: 20, reward: { xp: 0 } },
+  { id: "daily_4", period: "day", stat: "loginsDay", target: 1, reward: { coins: 0 } },
+  { id: "weekly_0", period: "week", stat: "winsWeek", target: 3, reward: { coins: 0 } },
+  { id: "weekly_1", period: "week", stat: "damageWeek", target: 10000, reward: { xp: 0 } },
+  { id: "weekly_2", period: "week", stat: "killsWeek", target: 25, reward: { coins: 0 } },
+  { id: "weekly_3", period: "week", stat: "squadWeek", target: 10, reward: { xp: 0 } },
+  { id: "weekly_4", period: "week", stat: "revivesWeek", target: 5, reward: { coins: 0 } },
+  { id: "ach_0", period: "all", stat: "headshots", target: 100, reward: { coins: 0 } },
+  { id: "ach_1", period: "all", stat: "damage", target: 50000, reward: { coins: 0 } },
+  { id: "ach_2", period: "all", stat: "wins", target: 25, reward: { coins: 0 } },
+  { id: "ach_3", period: "all", stat: "surviveMin", target: 500, reward: { coins: 0 } },
+  { id: "ach_4", period: "all", stat: "squadMatches", target: 10, reward: { coins: 0 } },
+  { id: "event_0", period: "all", stat: "wins", target: 1, reward: { coins: 0 } },
+  { id: "event_1", period: "all", stat: "rifleKills", target: 15, reward: { crate: 1 } },
+  { id: "event_2", period: "all", stat: "top10", target: 5, reward: { coins: 0 } },
+  { id: "event_3", period: "all", stat: "dmRounds", target: 3, reward: { coins: 0 } }
+];
+function missionValue(uid, def) {
+  if (!def.stat) return 0; /* no stat source configured */
+  const st = statsOf(uid);
+  /* Admin stat may be a period stat (killsDay/winsWeek), a base
+     stat (kills/wins) or a lifetime stat (headshots/top10).
+     Period counters are bumped as d_<base>/w_<base> with bases
+     matches/squad/kills/damage/survive/wins/revives/logins
+     (+ headshots/rifleKills/top10 from match_result). */
+  const base = String(def.stat).replace(/(Day|Week)$/, "");
+  const periodBase = base === "surviveMin" ? "survive"
+    : base === "squadMatches" ? "squad" : base;
+  if (def.period === "day")
+    return (st.dayKey === dayKey())
+      ? (st["d_" + periodBase] || 0) : 0;
+  if (def.period === "week")
+    return (st.weekKey === weekKey())
+      ? (st["w_" + periodBase] || 0) : 0;
+  const allKey = base === "survive" ? "surviveMin"
+    : base === "squad" ? "squadMatches" : base;
+  return st[allKey] || 0;
+}
+function claimKey(uid, id, period) {
+  return uid + "|" + id + "|" +
+    (period === "day" ? dayKey() : period === "week" ? weekKey() : "all");
+}
+function missionsView(uid) {
+  return effectiveMissions().map((d) => {
+    const v = missionValue(uid, d);
+    return { id: d.id, title: d.title, desc: d.desc,
+      period: d.periodName, stat: d.stat || "",
+      value: Math.min(v, d.target), target: d.target,
+      done: v >= d.target,
+      claimed: !!store.claims[claimKey(uid, d.id, d.period)],
+      reward_coins: d.reward.coins || 0,
+      reward_xp: d.reward.xp || 0,
+      reward_granite: d.reward.granite || 0,
+      reward: d.reward };
+  });
+}
+function grantReward(uid, reward) {
+  const bal = balanceOf(uid), st = statsOf(uid);
+  bal.init = true; /* server-credited: no legacy re-migration */
+  if (reward.coins) bal.coins += reward.coins;
+  if (reward.granite) bal.granite += reward.granite;
+  if (reward.xp) { st.xp += reward.xp;
+    // XP curve (29 Dec): level L->L+1 = base+(L-1)*growth,
+    // st.xp kul XP hai, level usi se banta hai (authoritative).
+    const curve = (store.gameConfig && store.gameConfig.xpCurve)
+      || { base: 100, growth: 50, max_level: 100 };
+    let lv = 1, left = st.xp;
+    while (lv < curve.max_level
+        && left >= curve.base + (lv - 1) * curve.growth) {
+      left -= curve.base + (lv - 1) * curve.growth; lv++;
+    }
+    st.level = lv; st.xpProgress = left;
+    st.xpNeeded = curve.base + (lv - 1) * curve.growth; }
+  if (reward.crate) {
+    const o = ownedOf(uid);
+    if (!Array.isArray(o.inventory_items)) o.inventory_items = [];
+    o.inventory_items.push({ id: "crate_" + now(), name: "CRATE",
+      category: "CRATE" });
+  }
+  saveStore();
+}
+/* ---------- game config + suspend (v2.9.0) ----------
+   One config object (game_config.js schema/defaults/validation)
+   persisted in store.gameConfig; admin app GET/POST
+   /admin/game-config (+ /reset), game reads GET /game-config
+   (scheduledMails unsent hidden from public). Server enforces:
+   missions, match reward + rank points, store sale discount,
+   feature switches, welcome reward (mailbox, first hello),
+   name-change price, daily-login claim, scheduled mails,
+   rank reset. Rest is config for the game client to apply.
+   Suspend: timed, separate from ban (ban wins). Stored in
+   store.suspensions[uid] and mirrored on the account
+   (acc.suspend_until / acc.suspend_reason); expiry auto-clears. */
+let gcReady = false;
+function gameConfig() {
+  if (!gcReady) {
+    store.gameConfig = GameConfig.normalizeStored(store.gameConfig);
+    gcReady = true;
+    if (applyRankReset(store.gameConfig)) saveStore();
+  }
+  return GameConfig.clone(store.gameConfig);
+}
+function publicGameConfig() {
+  const cfg = gameConfig();
+  cfg.scheduledMails = cfg.scheduledMails.filter((m) => m.sent);
+  return cfg;
+}
+function gcFeature(name) {
+  const f = gameConfig().features;
+  return !f || f[name] !== false;
+}
+function applyRankReset(cfg) {
+  if (!cfg.rank || !cfg.rank.reset_requested) return false;
+  v27Store();
+  for (const uid of Object.keys(store.stats))
+    if (store.stats[uid]) store.stats[uid].rankPoints = 0;
+  cfg.rank.reset_requested = false;
+  adminLog("info", "rank points reset by admin config");
+  return true;
+}
+function broadcastGameConfig() {
+  const msg = { t: "game_config", game_config: publicGameConfig() };
+  clients.forEach((c) => { if (c.playerId) send(c, msg); });
+}
+function saveGameConfig(input) {
+  const merged = GameConfig.mergeGameConfig(gameConfig(), input);
+  if (merged.error) return merged;
+  store.gameConfig = merged.config;
+  applyRankReset(store.gameConfig);
+  saveStore();
+  checkScheduledMails();
+  broadcastGameConfig();
+  adminLog("info", "game config saved: " + merged.changed.join(","));
+  return { config: gameConfig(), changed: merged.changed };
+}
+function resetGameConfigSections(sections) {
+  const r = GameConfig.resetGameConfig(gameConfig(), sections);
+  if (r.error) return r;
+  store.gameConfig = r.config;
+  saveStore();
+  broadcastGameConfig();
+  adminLog("info", "game config reset: " + r.changed.join(","));
+  return { config: gameConfig(), changed: r.changed };
+}
+/* config missions + stat tracking. Admin custom missions carry
+   their own stat (game_config schema) so they progress/claim;
+   built-in ids fall back to the MISSIONS table stat.
+   event_1 crate reward is kept from the old table. */
+function effectiveMissions() {
+  return gameConfig().missions.map((m) => {
+    const def = MISSIONS.find((d) => d.id === m.id);
+    const reward = { coins: m.reward_coins, xp: m.reward_xp,
+      granite: m.reward_granite || 0 };
+    if (def && def.reward && def.reward.crate) reward.crate = 1;
+    return { id: m.id, title: m.title, desc: m.desc,
+      period: m.period === "daily" ? "day"
+        : m.period === "weekly" ? "week" : "all",
+      periodName: m.period,
+      /* admin custom mission stat wins; built-in id falls back
+         to its known stat so old configs still progress */
+      stat: m.stat || (def ? def.stat : null),
+      target: m.target, reward };
+  });
+}
+function allPlayerUids() {
+  const uids = new Set(Object.keys(store.players || {}));
+  for (const k of Object.keys(store.accounts || {})) {
+    const acc = store.accounts[k];
+    if (acc && acc.uid) uids.add(acc.uid);
+  }
+  return [...uids];
+}
+function queueMailReward(uid, title, body, coins, granite, mailId) {
+  const message = title + (body ? "\n" + body : "");
+  if (coins > 0) queueReward(uid, { currency: "coins",
+    amount: coins, message, title, body: body || "",
+    scheduledMailId: mailId || null });
+  if (granite > 0) queueReward(uid, { currency: "sCoins",
+    amount: granite, message, title, body: body || "",
+    scheduledMailId: mailId || null });
+  if (!(coins > 0) && !(granite > 0))
+    queueReward(uid, { currency: null, amount: 0, message,
+      title, body: body || "", scheduledMailId: mailId || null });
+}
+function configDateMs(v) {
+  if (typeof v === "number") return v;
+  const t = Date.parse(String(v || ""));
+  return Number.isFinite(t) ? t : null;
+}
+function checkScheduledMails() {
+  const cfg = gameConfig();
+  const due = cfg.scheduledMails.filter((m) => !m.sent &&
+    configDateMs(m.send_at) !== null &&
+    configDateMs(m.send_at) <= now());
+  if (!due.length) return 0;
+  const uids = allPlayerUids();
+  for (const mail of due) {
+    for (const uid of uids)
+      queueMailReward(uid, mail.title, mail.body,
+        mail.coins, mail.granite, mail.id);
+    const stored = store.gameConfig.scheduledMails
+      .find((m) => m.id === mail.id);
+    if (stored) stored.sent = true;
+    adminLog("info", "scheduled mail sent " + mail.id +
+      " to " + uids.length + " players");
+  }
+  saveStore();
+  return due.length;
+}
+setInterval(() => { try { checkScheduledMails(); } catch (e) {} },
+  Math.max(100, parseInt(process.env.GAME_CONFIG_TICK_MS ||
+    "15000", 10) || 15000)).unref();
+setTimeout(() => { try { checkScheduledMails(); } catch (e) {} },
+  2000).unref();
+function grantWelcomeReward(uid) {
+  const w = gameConfig().welcome;
+  if (!w || (!w.coins && !w.granite && !w.item_id)) return;
+  v27Store();
+  const key = uid + "|welcome";
+  if (store.claims[key]) return;
+  store.claims[key] = now();
+  queueMailReward(uid, "Welcome reward", "", w.coins, w.granite,
+    "welcome");
+  if (w.item_id) queueReward(uid, { currency: null, amount: 0,
+    itemId: w.item_id, itemName: w.item_id.toUpperCase(),
+    message: "Welcome reward", title: "Welcome reward",
+    body: "", scheduledMailId: "welcome" });
+  saveStore();
+}
+function dailyLoginView(uid) {
+  const st = statsOf(uid);
+  return { day: st.loginStreakDay || 1,
+    streak: st.loginStreak || 0,
+    claimed_today: st.loginClaimDay === dayKey(),
+    rewards: gameConfig().dailyLogin };
+}
+function claimDailyLogin(uid) {
+  const st = statsOf(uid);
+  const today = dayKey();
+  if (st.loginClaimDay === today)
+    return { ok: false, msg: "ALREADY CLAIMED TODAY" };
+  const yesterday = new Date(now() - 86400000)
+    .toISOString().slice(0, 10);
+  st.loginStreak = (st.loginClaimDay === yesterday)
+    ? (st.loginStreak || 0) + 1 : 1;
+  const day = ((st.loginStreak - 1) % 7) + 1;
+  st.loginStreakDay = day;
+  st.loginClaimDay = today;
+  const row = gameConfig().dailyLogin
+    .find((d) => d.day === day) ||
+    { day, coins: 0, granite: 0, item_id: "" };
+  grantReward(uid, { coins: row.coins, granite: row.granite });
+  if (row.item_id)
+    grantOwnedItem(uid, row.item_id, null, "DAILY LOGIN", 1);
+  saveStore();
+  return { ok: true, day, streak: st.loginStreak,
+    reward: { coins: row.coins, granite: row.granite,
+      item_id: row.item_id } };
+}
+function storeSalePrice(price) {
+  const sale = gameConfig().storeSale;
+  if (!sale || !(sale.discount_percent > 0)) return price;
+  if (sale.ends_at && configDateMs(sale.ends_at) !== null &&
+      configDateMs(sale.ends_at) <= now())
+    return price;
+  return Math.max(1, Math.floor(price * (100 - sale.discount_percent) / 100));
+}
+/* ----- suspend (timed; ban is separate and checked first) ----- */
+function clearSuspend(uid) {
+  if (store.suspensions) delete store.suspensions[uid];
+  const acc = accountByUid(uid);
+  if (acc) { delete acc.suspend_until; delete acc.suspend_reason; }
+  if (store.players[uid]) {
+    delete store.players[uid].suspend_until;
+    delete store.players[uid].suspend_reason;
+  }
+}
+function suspendInfo(uid) {
+  if (!uid) return null;
+  let s = (store.suspensions || {})[uid] || null;
+  if (!s) {
+    const acc = accountByUid(uid);
+    const until = (acc && acc.suspend_until) ||
+      (store.players[uid] && store.players[uid].suspend_until);
+    if (until) s = { suspend_until: until,
+      reason: (acc && acc.suspend_reason) ||
+        (store.players[uid] &&
+          store.players[uid].suspend_reason) || "" };
+  }
+  if (!s || !s.suspend_until) return null;
+  if (s.suspend_until <= now()) {
+    clearSuspend(uid); saveStore(); return null;
+  }
+  return { suspend_until: s.suspend_until,
+    reason: s.reason || "", at: s.at || null };
+}
+function suspendMessage(s) {
+  return "Account suspended until " +
+    new Date(s.suspend_until).toISOString()
+      .slice(0, 16).replace("T", " ") + " UTC" +
+    (s.reason ? ". Reason: " + s.reason : "");
+}
+function suspendFields(s) {
+  return s ? { suspended: true, suspend_until: s.suspend_until,
+      suspend_reason: s.reason, reason: s.reason,
+      msg: suspendMessage(s) }
+    : { suspended: false, suspend_until: null,
+        suspend_reason: "", reason: "" };
+}
+function setSuspend(uid, until, reason) {
+  if (!store.suspensions || typeof store.suspensions !== "object")
+    store.suspensions = {};
+  store.suspensions[uid] = { suspend_until: until,
+    reason: reason || "", at: now() };
+  const acc = accountByUid(uid);
+  if (acc) { acc.suspend_until = until;
+    acc.suspend_reason = reason || ""; }
+  if (store.players[uid]) {
+    store.players[uid].suspend_until = until;
+    store.players[uid].suspend_reason = reason || "";
+  }
+  saveStore();
+  const conn = clients.get(uid);
+  if (conn) {
+    try {
+      send(conn, Object.assign({ t: "error", code: "suspended" },
+        suspendFields(suspendInfo(uid))));
+      conn.close();
+    } catch (e) { /* already gone */ }
+  }
+  return suspendInfo(uid);
+}
+/* duration: "1h|6h|1d|3d|7d|30d" (or any <n>h/<n>d), or
+   days/customDays + hours + minutes, or explicit suspend_until */
+function parseSuspendUntil(d) {
+  const explicit = d.suspend_until ?? d.until;
+  if (explicit !== undefined && explicit !== null && explicit !== "") {
+    const t = typeof explicit === "number"
+      ? explicit : Date.parse(String(explicit));
+    if (!Number.isFinite(t))
+      return { error: "suspend_until must be a valid timestamp" };
+    return { until: t };
+  }
+  let ms = 0;
+  if (d.duration !== undefined && d.duration !== null &&
+      d.duration !== "") {
+    const m = /^(\d+(?:\.\d+)?)\s*(h|d)$/i
+      .exec(String(d.duration).trim());
+    if (!m)
+      return { error: "duration must be like 1h, 6h, 1d, 3d, 7d, 30d" };
+    ms += Number(m[1]) * (m[2].toLowerCase() === "d"
+      ? 86400000 : 3600000);
+  }
+  const days = Number(d.customDays ?? d.custom_days ?? d.days ??
+    d.durationDays ?? 0);
+  const hours = Number(d.hours ?? d.durationHours ?? 0);
+  const minutes = Number(d.minutes ?? d.durationMinutes ?? 0);
+  if (![days, hours, minutes].every(Number.isFinite) ||
+      days < 0 || hours < 0 || minutes < 0)
+    return { error: "days/hours/minutes must be 0 or more" };
+  ms += ((days * 24 + hours) * 60 + minutes) * 60000;
+  if (!(ms > 0))
+    return { error: "duration required (1h/6h/1d/3d/7d/30d or custom days)" };
+  if (ms > 365 * 86400000)
+    return { error: "suspend max 365 days" };
+  return { until: now() + ms };
+}
+
+/* ---------- S Pass editor (v2.8.0) ----------
+   Pass config server store me rehta hai (store.passConfig), admin
+   app GET/POST /admin/pass-config se badalta hai (ADMIN_TOKEN).
+   Config shape (contract):
+   { season_id, season_name, start_date, end_date, premium_price,
+     levels, rewards: [ { level, free: Reward, premium: Reward } ] }
+   Reward = { type: "none"|"coins"|"granite"|"item", amount,
+              item_id (sirf type=item par) }
+   Player ko progress message me pass_config milta hai; pass_claim
+   reward ISI config se deta hai. season_id badla to sab players ka
+   pass level/sp/claims/premium reset (owned items + balance bache
+   rehte hain); same season_id edit = sirf rewards update, no reset. */
+/* Game ke built-in item ids (pass.gd grant ids + emotes + admin
+   S PASS picker ke saare 70 ids, neeche). Admin catalog items
+   (store.catalogItems) iske upar jud jaate hain. */
+const BUILTIN_PASS_ITEMS = {
+  pass_ticket: { name: "TICKET", section: "inventory_items" },
+  crate: { name: "CRATE", section: "inventory_items" },
+  pass_cap: { name: "CAP", section: "outfit_head" },
+  pass_helmet: { name: "HELMET", section: "inventory_equipment" },
+  pass_vest: { name: "VEST", section: "inventory_equipment" },
+  pass_armor: { name: "ARMOR SET", section: "s_wears" },
+  pass_gun: { name: "GUN", section: "inventory_weapons" },
+  pass_s_gun: { name: "S GUN", section: "s_weapons" },
+  pass_parachute: { name: "PARACHUTE", section: "inventory_parachute" },
+  pass_jeep: { name: "JEEP", section: "inventory_vehicles" },
+  emote_clap: { name: "CLAP", section: "character_emotes" },
+  emote_dance: { name: "DANCE", section: "character_emotes" },
+  emote_salute: { name: "SALUTE", section: "character_emotes" },
+  emote_wave: { name: "WAVE", section: "character_emotes" }
+};
+/* Admin S PASS editor item picker (MainActivity.kt spItems, 70 ids):
+   pass rewards + vehicles + loot_table.gd weapons (28) / scopes (7)
+   / attachments (12) / health (5). "crate" upar pehle se hai, baaki
+   69 yahan judte hain — warna owner weapon/vehicle chune to save par
+   400 unknown item_id aata tha. Section = game owned key
+   (game_state.gd OWNED_KEYS / inventory.gd tabs), taaki pass_claim
+   grant sahi tab me dikhe: weapons inventory_weapons, vehicles
+   inventory_vehicles, scopes/attachments inventory_equipment,
+   health inventory_items, horse pets. Bina pass_ wale variants
+   (armor/s_gun/gun/...) apne pass_ wale jodidaar ke section me. */
+for (const [section, items] of [
+  ["inventory_items", [["ticket", "TICKET"], ["bandage", "BANDAGE"],
+    ["first_aid", "FIRST AID KIT"], ["medikit", "MEDIKIT"],
+    ["painkiller", "PAINKILLER"], ["energy_drink", "ENERGY DRINK"]]],
+  ["outfit_head", [["cap", "CAP"]]],
+  ["inventory_equipment", [["helmet", "HELMET"], ["vest", "VEST"],
+    ["red_dot", "RED DOT SIGHT"],
+    ["holographic", "HOLOGRAPHIC SIGHT"], ["scope_2x", "2X SCOPE"],
+    ["scope_3x", "3X SCOPE"], ["scope_4x", "4X SCOPE"],
+    ["scope_6x", "6X SCOPE"], ["scope_8x", "8X SCOPE"],
+    ["suppressor", "SUPPRESSOR"], ["compensator", "COMPENSATOR"],
+    ["flash_hider", "FLASH HIDER"], ["vertical_grip", "VERTICAL GRIP"],
+    ["angled_grip", "ANGLED GRIP"],
+    ["tactical_stock", "TACTICAL STOCK"], ["cheek_pad", "CHEEK PAD"],
+    ["extended_mag", "EXTENDED MAG"],
+    ["quickdraw_mag", "QUICKDRAW MAG"],
+    ["extended_quickdraw_mag", "EXTENDED QUICKDRAW MAG"],
+    ["laser_sight", "LASER SIGHT"], ["bullet_loops", "BULLET LOOPS"]]],
+  ["s_wears", [["armor", "ARMOR SET"]]],
+  ["inventory_weapons", [["gun", "GUN"], ["ak47", "VAK-7"],
+    ["m4a1", "N4A1"], ["scar_l", "SCER 16"], ["hk416", "HAWK-416"],
+    ["aug", "AUC 3"], ["p90", "P-90C"], ["mp5", "MPK5"],
+    ["vector", "VEC-9"], ["uzi", "UZ-9"], ["benelli_m4", "SG-101"],
+    ["remington_870", "SG-87"], ["spas12", "SG-12X"],
+    ["awm", "AW3M"], ["barrett_m82", "B-50"], ["m24", "M-24S"],
+    ["dragunov", "DMR-7"], ["sr25", "SR-14"], ["vss", "VS-9"],
+    ["m249", "LM-249"], ["pkm", "LM-7"], ["crossbow", "CROSSBOW"],
+    ["glock17", "P-17G"], ["desert_eagle", "DESERT PISTOL"],
+    ["knife", "KNIFE"], ["machete", "MACHETE"], ["axe", "AXE"],
+    ["bat", "BAT"], ["pan", "PAN"]]],
+  ["s_weapons", [["s_gun", "S GUN"]]],
+  ["inventory_parachute", [["parachute", "PARACHUTE"]]],
+  ["inventory_vehicles", [["jeep", "JEEP"], ["sedan", "SEDAN"],
+    ["minitruck", "MINI TRUCK"], ["hypercar", "HYPERCAR"],
+    ["sportbike", "SPORT BIKE"], ["advbike", "ADVENTURE BIKE"],
+    ["atv", "ATV"], ["monster", "MONSTER TRUCK"]]],
+  ["pets", [["horse", "HORSE"]]]
+]) {
+  for (const [id, name] of items)
+    if (!BUILTIN_PASS_ITEMS[id])
+      BUILTIN_PASS_ITEMS[id] = { name, section };
+}
+function knownPassItems() {
+  const out = {};
+  for (const id of Object.keys(BUILTIN_PASS_ITEMS))
+    out[id] = { id, name: BUILTIN_PASS_ITEMS[id].name,
+      section: BUILTIN_PASS_ITEMS[id].section, source: "builtin" };
+  for (const it of (Array.isArray(store.catalogItems)
+      ? store.catalogItems : [])) {
+    if (!it || !it.id) continue;
+    const section = /^[a-z_]{1,40}$/.test(String(it.section || ""))
+      ? String(it.section) : "inventory_items";
+    out[String(it.id)] = { id: String(it.id),
+      name: String(it.name || it.id), section, source: "catalog",
+      rarity: it.rarity || "", iconUrl: it.iconUrl || "",
+      modelUrl: it.modelUrl || "" };
+  }
+  return out;
+}
+/* Resolve an admin item reference given by id OR by display
+   name (e.g. "ak47", "VAK-7", "FIRST AID KIT", a catalog name)
+   to a real owned item {id,name,section,...}. Unknown custom
+   names still grant as a visible inventory item (slug id) —
+   never silently dropped. */
+function resolveItem(itemId, itemName) {
+  const known = knownPassItems();
+  const norm = (v) => String(v || "").trim().toLowerCase()
+    .replace(/[^a-z0-9]+/g, "");
+  const byNorm = {};
+  for (const id of Object.keys(known)) {
+    byNorm[norm(id)] = known[id];
+    if (known[id].name) byNorm[norm(known[id].name)] = known[id];
+  }
+  for (const cand of [itemId, itemName]) {
+    if (!cand) continue;
+    if (known[String(cand).trim()]) return known[String(cand).trim()];
+    const hit = byNorm[norm(cand)];
+    if (hit) return hit;
+  }
+  const rawName = String(itemName || itemId || "").trim()
+    .slice(0, 80);
+  const rawId = String(itemId || "").trim().slice(0, 80);
+  const slug = (rawId && /^[A-Za-z0-9_-]+$/.test(rawId))
+    ? rawId
+    : rawName.toLowerCase().replace(/[^a-z0-9]+/g, "_")
+        .replace(/^_+|_+$/g, "").slice(0, 64) || "item";
+  return { id: slug, name: (rawName || slug).toUpperCase(),
+    section: "inventory_items", source: "custom" };
+}
+/* Grant into the real owned store (progress.owned), in the
+   item's own section so it is visible in the right tab. */
+function grantOwnedItem(uid, itemId, itemName, category, count) {
+  const meta = resolveItem(itemId, itemName);
+  const o = ownedOf(uid);
+  const section = /^[a-z_]{1,40}$/.test(String(meta.section || ""))
+    ? meta.section : "inventory_items";
+  if (!Array.isArray(o[section])) o[section] = [];
+  const n = Math.max(1, count | 0 || 1);
+  let item = o[section].find((x) => x && x.id === meta.id);
+  if (item) item.count = (item.count | 0 || 1) + n;
+  else {
+    item = { id: meta.id, name: meta.name,
+      category: category || "ADMIN", count: n };
+    if (meta.rarity) item.rarity = meta.rarity;
+    if (meta.iconUrl) item.iconUrl = meta.iconUrl;
+    if (meta.modelUrl) item.modelUrl = meta.modelUrl;
+    o[section].push(item);
+  }
+  saveStore();
+  return { id: item.id, name: item.name, section,
+    count: item.count };
+}
+/* Default SEASON 01: pass.gd reward cells ka mirror, 20 levels par.
+   pass.gd 50 levels ka 6-icon cycle hai (index posmod(lv-11,6)):
+   free icons coins200/ticket/cap/xp x2/crate/coins300,
+   excl icons granite60/helmet/vest/s_gun/parachute/jeep;
+   level 1 par index 2 = cap + vest.
+   Contract me xp type nahi hai, isliye xp x2 cell = coins 200.
+   Level 20 = pass.gd ke pinned MAX column jaisa: free gun +
+   premium armor set. */
+function defaultPassConfig() {
+  // Rewards abhi daale nahi (29 Dec): blank, admin editor bharega.
+  const freeCycle = Array(6).fill({ type: "none", amount: 0 });
+  const premiumCycle = Array(6).fill({ type: "none", amount: 0 });
+  const rewards = [];
+  for (let lv = 1; lv <= 20; lv++) {
+    const i = ((lv - 11) % 6 + 6) % 6; /* pass.gd posmod(lv-11,6) */
+    rewards.push({ level: lv,
+      free: Object.assign({}, freeCycle[i]),
+      premium: Object.assign({}, premiumCycle[i]) });
+  }
+  rewards[19] = { level: 20,
+    free: { type: "none", amount: 0 },
+    premium: { type: "none", amount: 0 } };
+  return { season_id: "season_01", season_name: "SEASON 01",
+    start_date: "2026-12-28", end_date: "2027-01-27",
+    premium_price: 899, levels: 20, rewards };
+}
+function passInt(v) {
+  if (typeof v === "boolean" || v === null || v === undefined)
+    return null;
+  const n = Number(v);
+  return Number.isInteger(n) ? n : null;
+}
+function passDateOk(v) {
+  if (typeof v !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(v))
+    return false;
+  const d = new Date(v + "T00:00:00Z");
+  return !Number.isNaN(d.getTime()) &&
+    d.toISOString().slice(0, 10) === v;
+}
+/* Ek reward validate+normalize. {reward} ya {error} return. */
+function validatePassReward(r, where, known, checkItems) {
+  if (!r || typeof r !== "object" || Array.isArray(r))
+    return { error: where + ": reward object required" };
+  const type = String(r.type || "");
+  if (!["none", "coins", "granite", "item"].includes(type))
+    return { error: where + ": bad reward type" };
+  if (type === "none") return { reward: { type: "none", amount: 0 } };
+  const amount = passInt(r.amount);
+  const cap = type === "coins" ? 1000000
+    : type === "granite" ? 100000 : 100;
+  if (amount === null || amount < (type === "item" ? 1 : 0) ||
+      amount > cap)
+    return { error: where + ": amount out of range (max " + cap + ")" };
+  if (type === "item") {
+    const itemId = String(r.item_id || "").trim();
+    if (!itemId)
+      return { error: where + ": item_id required" };
+    if (checkItems && !known[itemId])
+      return { error: where + ": unknown item_id " + itemId.slice(0, 64) };
+    return { reward: { type, item_id: itemId, amount } };
+  }
+  return { reward: { type, amount } };
+}
+/* Poora config validate+normalize (rewards har level ke liye,
+   missing level = none/none). {config} ya {error}. checkItems
+   false sirf stored config load karne ke liye hai, taaki catalog
+   item delete hone par saved season default par na gir jaye. */
+function validatePassConfig(input, checkItems) {
+  if (!input || typeof input !== "object" || Array.isArray(input))
+    return { error: "pass config object required" };
+  const seasonId = String(input.season_id || "").trim();
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(seasonId))
+    return { error: "season_id required (letters/numbers/_/-, max 64)" };
+  const seasonName = String(input.season_name || "").trim();
+  if (!seasonName || seasonName.length > 40)
+    return { error: "season_name required, max 40 chars" };
+  const prev = (store.passConfig && typeof store.passConfig === "object")
+    ? store.passConfig : defaultPassConfig();
+  const startDate = input.start_date === undefined
+    ? String(prev.start_date || "") : String(input.start_date || "");
+  const endDate = input.end_date === undefined
+    ? String(prev.end_date || "") : String(input.end_date || "");
+  if (!passDateOk(startDate) || !passDateOk(endDate))
+    return { error: "start_date/end_date must be YYYY-MM-DD" };
+  if (endDate < startDate)
+    return { error: "end_date before start_date" };
+  const premiumPrice = passInt(input.premium_price);
+  if (premiumPrice === null || premiumPrice < 0 ||
+      premiumPrice > 100000)
+    return { error: "premium_price must be 0..100000" };
+  const levels = passInt(input.levels);
+  if (levels === null || levels < 1 || levels > 50)
+    return { error: "levels must be 1..50" };
+  if (!Array.isArray(input.rewards) ||
+      input.rewards.length > levels)
+    return { error: "rewards array required, max one row per level" };
+  const known = knownPassItems();
+  const byLevel = {};
+  for (const row of input.rewards) {
+    if (!row || typeof row !== "object" || Array.isArray(row))
+      return { error: "reward row object required" };
+    const lv = passInt(row.level);
+    if (lv === null || lv < 1 || lv > levels)
+      return { error: "reward level out of range 1.." + levels };
+    if (byLevel[lv]) return { error: "duplicate reward level " + lv };
+    const free = validatePassReward(row.free,
+      "level " + lv + " free", known, checkItems);
+    if (free.error) return free;
+    const premium = validatePassReward(row.premium,
+      "level " + lv + " premium", known, checkItems);
+    if (premium.error) return premium;
+    byLevel[lv] = { level: lv, free: free.reward,
+      premium: premium.reward };
+  }
+  const rewards = [];
+  for (let lv = 1; lv <= levels; lv++)
+    rewards.push(byLevel[lv] || { level: lv,
+      free: { type: "none", amount: 0 },
+      premium: { type: "none", amount: 0 } });
+  return { config: { season_id: seasonId, season_name: seasonName,
+    start_date: startDate, end_date: endDate,
+    premium_price: premiumPrice, levels, rewards } };
+}
+function passConfig() {
+  if (!store.passConfig || typeof store.passConfig !== "object" ||
+      !Array.isArray(store.passConfig.rewards))
+    store.passConfig = defaultPassConfig();
+  return JSON.parse(JSON.stringify(store.passConfig));
+}
+(function initPassConfig() {
+  const stored = validatePassConfig(store.passConfig, false);
+  store.passConfig = stored.config || defaultPassConfig();
+})();
+/* Player ka pass state current season ke hisab se. Purana state
+   (season_id bina) current season ka mana jata hai — reset nahi. */
+function passStateOf(uid) {
+  v27Store();
+  const cfg = passConfig();
+  let pass = store.passState[uid];
+  if (!pass || typeof pass !== "object" || Array.isArray(pass))
+    pass = store.passState[uid] =
+      { level: 1, sp: 0, premium: false, season_id: cfg.season_id };
+  if (pass.season_id && pass.season_id !== cfg.season_id) {
+    pass.level = 1; pass.sp = 0; pass.premium = false;
+    pass.season_id = cfg.season_id;
+  }
+  if (!pass.season_id) pass.season_id = cfg.season_id;
+  pass.level = Math.max(1, Math.min(cfg.levels, pass.level | 0 || 1));
+  pass.sp = Math.max(0, pass.sp | 0);
+  pass.premium = !!pass.premium;
+  return pass;
+}
+function passClaimKey(uid, seasonId, track, level) {
+  return uid + "|pass|" + seasonId + "|" + track + "|" + level;
+}
+function passClaimedList(uid) {
+  v27Store();
+  const cfg = passConfig();
+  const out = [];
+  for (const key of Object.keys(store.claims)) {
+    const parts = key.split("|");
+    if (parts[0] !== uid || parts[1] !== "pass") continue;
+    let track = null, level = null;
+    if (parts.length === 5 && parts[2] === cfg.season_id) {
+      track = parts[3]; level = parts[4];
+    } else if (parts.length === 4 && cfg.season_id === "season_01") {
+      track = parts[2]; level = parts[3]; /* purani claim key */
+    } else continue;
+    if (track === "excl") { out.push("premium_" + level);
+      out.push("excl_" + level); }
+    else out.push(track + "_" + level);
+  }
+  return out;
+}
+function grantPassReward(uid, reward) {
+  const bal = balanceOf(uid);
+  if (reward.type === "coins") bal.coins += reward.amount;
+  else if (reward.type === "granite") bal.granite += reward.amount;
+  else if (reward.type === "item") {
+    grantOwnedItem(uid, reward.item_id, null, "S PASS",
+      reward.amount);
+  }
+  saveStore();
+}
+/* Admin save: validate, store, season badla to sab ka pass reset
+   (owned/balance safe), online players ko fresh progress bhejo. */
+function savePassConfig(input) {
+  const checked = validatePassConfig(input, true);
+  if (checked.error) return checked;
+  const prev = passConfig();
+  const cfg = checked.config;
+  const seasonReset = prev.season_id !== cfg.season_id;
+  store.passConfig = cfg;
+  if (seasonReset) {
+    v27Store();
+    for (const uid of Object.keys(store.passState))
+      store.passState[uid] = { level: 1, sp: 0, premium: false,
+        season_id: cfg.season_id };
+    for (const key of Object.keys(store.claims))
+      if (key.split("|")[1] === "pass") delete store.claims[key];
+  }
+  saveStore();
+  clients.forEach((c) => { if (c.playerId) sendProgress(c); });
+  adminLog("info", "pass config saved " + cfg.season_id + " " +
+    cfg.season_name + " levels " + cfg.levels +
+    (seasonReset ? " (season reset)" : ""));
+  return { config: passConfig(), season_reset: seasonReset };
+}
+function leaderboardView(limit) {
+  v27Store();
+  const uids = new Set(allPlayerUids());
+  for (const uid of Object.keys(store.stats || {})) uids.add(uid);
+  for (const uid of Object.keys(store.balances || {}))
+    if (playerExists(uid)) uids.add(uid);
+  return [...uids].map((uid) => {
+    const st = store.stats[uid] || {};
+    const bal = balanceView(uid);
+    const acc = accountByUid(uid);
+    return { id: uid, uid, gaming_uid: gamingUidOf(uid),
+      name: (acc && (acc.name || acc.username)) ||
+        (store.players[uid] || {}).name || uid,
+      nickname: (acc && acc.name) ||
+        (store.players[uid] || {}).name || null,
+      kills: st.kills || 0, wins: st.wins || 0,
+      deaths: st.deaths || 0, damage: st.damage || 0,
+      headshots: st.headshots || 0, matches: st.matches || 0,
+      level: st.level || 1, xp: st.xp || 0,
+      rankPoints: st.rankPoints || 0,
+      coins: bal.coins, granite: bal.granite, sCoins: bal.granite,
+      balance: bal,
+      avatar: store.avatars[uid] || "",
+      online: clients.has(uid) };
+  }).sort((a, b) => (b.rankPoints - a.rankPoints) ||
+    (b.wins - a.wins) || (b.kills - a.kills)).slice(0, limit || 50);
+}
+/* Economy totals from the real balances store (admin stats /
+   players). Only known players count. */
+function economyView() {
+  v27Store();
+  let totalCoins = 0, totalGranite = 0, tracked = 0;
+  for (const uid of allPlayerUids()) {
+    const bal = balanceView(uid);
+    totalCoins += bal.coins; totalGranite += bal.granite;
+    if (store.balances[uid]) tracked++;
+  }
+  return { totalCoins, totalGranite,
+    total_coins: totalCoins, total_granite: totalGranite,
+    coins: totalCoins, granite: totalGranite, sCoins: totalGranite,
+    players: allPlayerUids().length, balances_tracked: tracked };
+}
+function communityView(selfId) {
+  const out = [];
+  clients.forEach((c, uid) => {
+    if (uid !== selfId) out.push({ id: uid, name: c.name, online: true,
+      inMatch: !!(c.room && c.room.started),
+      avatar: store.avatars[uid] || "" });
+  });
+  return out.slice(0, 100);
+}
+/* ----- matchmaking ----- */
+function matchRoomView(room) { return roomView(room); }
+function spawnJoinWindowMs() {
+  if (process.env.SPAWN_JOIN_MS)
+    return Math.max(0, parseInt(process.env.SPAWN_JOIN_MS, 10) || 0);
+  const c = gameConfig().spawnIsland || {};
+  const sec = Number(c.timer_sec);
+  return 7000 + Math.round((Number.isFinite(sec) ? sec : 30) * 1000);
+}
+function startMatchRoom(room) {
+  if (room.started) return;
+  if (room.queueTimer) clearTimeout(room.queueTimer);
+  initRoom(room);
+  room.started = true;
+  room.startedAt = now();
+  room.winnerId = null; room.winnerTeam = null;
+  room.zonePlan = null;
+  armTdmTimer(room);
+  const cap = modeCapacity(room.mode);
+  const key = poolKey(room.mode, room.ranked, room.map);
+  if (room.mode === "tdm") {
+    /* TDM: spawn island / plane nahi, seedha arena match.
+       Late-join window chhota (loading) — bot ki jagah real. */
+    room.spawnJoinUntil = now() + 7000;
+    room.zoneStartAt = 0;
+    room.phase = "match";
+  } else {
+    /* Spawn island: loading + timer tak late-join, bot ki jagah
+       real, kul capacity hi. Zone plane phase se server clock. */
+    room.spawnJoinUntil = now() + spawnJoinWindowMs();
+    room.zoneStartAt = room.spawnJoinUntil;
+    room.phase = "spawn_island";
+  }
+  room.phaseAt = now();
+  waitingMatches.set(key, room);
+  room.spawnJoinTimer = setTimeout(() => {
+    if (waitingMatches.get(key) === room)
+      waitingMatches.delete(key);
+  }, Math.max(50, room.spawnJoinUntil - now() + 50));
+  if (room.spawnJoinTimer.unref) room.spawnJoinTimer.unref();
+  room.seed = (Math.random() * 1e9) | 0;
+  room.startAt = now() + 7000;
+  const list = [...room.players.values()].filter((pp) => clients.has(pp.id));
+  room.startedWith = list.length;
+  /* Squad/team: party group saath. BR squad 0..24; TDM blue pehle
+     4 (group poora fit ho tabhi), baaki red — party tootti nahi. */
+  const groups = room.groups && room.groups.length
+    ? room.groups : list.map((pp) => [pp.id]);
+  let squad = 0, inSquad = 0;
+  const squadOf = {};
+  for (const g of groups) {
+    const members = g.filter((id) => room.players.has(id));
+    if (!members.length) continue;
+    if (inSquad > 0 && inSquad + members.length > 4) { squad++; inSquad = 0; }
+    for (const id of members) { squadOf[id] = squad; inSquad++; }
+    if (inSquad >= 4) { squad++; inSquad = 0; }
+  }
+  list.forEach((pp, i) => {
+    pp.alive = true; pp.hp = 200; pp.kills = 0; pp.deaths = 0;
+    pp.knocked = false; pp.bleed = 0; pp.lastHitBy = null;
+    pp.lastAttackerName = ""; pp.lobby = false; pp.hasPos = false;
+    pp.damageDealt = 0; pp.placement = null; pp.minPlacement = null;
+    pp.lastZoneDamageAt = 0;
+    pp.squad = squadOf[pp.id] !== undefined ? squadOf[pp.id]
+      : Math.floor(i / 4);
+    pp.team = room.mode === "tdm"
+      ? (pp.squad === 0 ? "blue" : "red")
+      : "squad" + pp.squad;
+    const st = statsOf(pp.id); st.matches++;
+    if (list.length > 1) st.squadMatches++;
+    bumpPeriod(pp.id, "matches", 1);
+    if (list.length > 1) bumpPeriod(pp.id, "squad", 1);
+  });
+  room.tdmScore = { blue: 0, red: 0 };
+  room.lootTaken = new Set();
+  room.vehicles = {};
+  room.spectators = room.spectators || new Set();
+  saveStore();
+  broadcastRoom(room, {
+    t: "match_start", code: room.code, map: room.map, mode: room.mode,
+    ranked: !!room.ranked, phase: room.phase,
+    state: "started",
+    seed: room.seed, startAt: room.startAt, serverTime: now(),
+    hostId: room.hostId, capacity: cap,
+    realPlayers: list.length, players_found: list.length,
+    botFill: Math.max(0, cap - list.length),
+    totalPlayers: cap,
+    tdmScore: room.tdmScore, tdmTarget: TDM_TARGET, tdmTimeLeft: tdmTimeLeft(room),
+    zone: zoneStateAt(room),
+    spawn_left_sec: room.mode === "tdm" ? 0
+      : Math.max(0, Math.round((room.spawnJoinUntil - now()) / 1000) - 5),
+    players: list.map((pp, i) => ({ id: pp.id, name: pp.name, spawn: i,
+      squad: pp.squad, team: pp.team,
+      avatar: store.avatars[pp.id] || "" }))
+  });
+  broadcastRoom(room, roomView(room));
+  adminLog("info", "match " + room.code + " " + room.mode +
+    (room.ranked ? " ranked" : " unranked") +
+    " started real=" + list.length +
+    " bots=" + Math.max(0, cap - list.length));
+}
+function bumpPeriod(uid, base, n) {
+  const st = statsOf(uid);
+  if (st.dayKey !== dayKey()) {
+    st.dayKey = dayKey();
+    for (const k of Object.keys(st)) if (k.startsWith("d_")) st[k] = 0;
+  }
+  if (st.weekKey !== weekKey()) {
+    st.weekKey = weekKey();
+    for (const k of Object.keys(st)) if (k.startsWith("w_")) st[k] = 0;
+  }
+  st["d_" + base] = (st["d_" + base] || 0) + n;
+  st["w_" + base] = (st["w_" + base] || 0) + n;
+}
+/* Matchmaking pool (owner logic): first join opens pool with
+   random wait_min..wait_max sec window (default 10-13s). Few
+   players (<50) at window end -> start, bots fill to 100.
+   Many players (>=50): keep collecting while arrivals are
+   active; start when full (100), or arrivals quiet for one
+   initial-window length, or hard cap max_timer_min (default
+   5 min) from first join — whichever first. */
+function matchmakingConfig() {
+  const c = gameConfig().matchmaking || {};
+  return {
+    waitMinMs: MATCH_WAIT_MS !== null ? MATCH_WAIT_MS
+      : Math.round((Number(c.wait_min_sec) || 10) * 1000),
+    waitMaxMs: MATCH_WAIT_MS !== null ? MATCH_WAIT_MS
+      : Math.round((Number(c.wait_max_sec) || 13) * 1000),
+    capMs: Math.round((Number(c.max_timer_min) || 5) * 60000)
+  };
+}
+function poolEtaMs(room) {
+  return Math.max(0, (room.queueStartAt || now()) - now());
+}
+function queueBroadcast(room) {
+  broadcastRoom(room, { t: "match_queue", code: room.code,
+    state: "waiting", mode: room.mode, map: room.map,
+    ranked: !!room.ranked, phase: room.phase || "lobby",
+    players: room.players.size,
+    players_found: room.players.size,
+    capacity: modeCapacity(room.mode),
+    eta_sec: Math.ceil(poolEtaMs(room) / 1000),
+    startsAt: room.queueStartAt || null,
+    deadlineAt: room.poolDeadlineAt || null,
+    playerIds: [...room.players.keys()],
+    serverTime: now() });
+}
+function schedulePoolTimer(room) {
+  if (room.queueTimer) clearTimeout(room.queueTimer);
+  if (room.started || !rooms.has(room.code)) return;
+  if (room.players.size >= modeCapacity(room.mode)) {
+    startMatchRoom(room); return;
+  }
+  const t = now();
+  let wakeAt;
+  if (room.players.size >= MATCH_COLLECT_THRESHOLD) {
+    /* collecting: quiet period = initial window length */
+    wakeAt = Math.min(room.poolDeadlineAt,
+      Math.max(t + 50, room.poolLastJoinAt + room.poolWaitMs));
+  } else {
+    wakeAt = Math.min(room.poolDeadlineAt,
+      room.poolCreatedAt + room.poolWaitMs);
+  }
+  room.queueStartAt = wakeAt;
+  room.queueTimer = setTimeout(() => poolTimerFired(room),
+    Math.max(10, wakeAt - t));
+  if (room.queueTimer.unref) room.queueTimer.unref();
+}
+function poolTimerFired(room) {
+  if (room.started || !rooms.has(room.code) ||
+      room.players.size === 0) return;
+  const t = now();
+  if (room.players.size >= modeCapacity(room.mode) ||
+      t >= room.poolDeadlineAt) { startMatchRoom(room); return; }
+  if (room.players.size >= MATCH_COLLECT_THRESHOLD &&
+      t - room.poolLastJoinAt < room.poolWaitMs) {
+    schedulePoolTimer(room); queueBroadcast(room); return;
+  }
+  startMatchRoom(room);
+}
+function poolPlayerLeft(room) {
+  if (!room || room.kind !== "match" || room.started) return;
+  if (room.players.size === 0) {
+    if (room.queueTimer) clearTimeout(room.queueTimer);
+    const k = poolKey(room.mode, room.ranked, room.map);
+    if (waitingMatches.get(k) === room)
+      waitingMatches.delete(k);
+    rooms.delete(room.code);
+    return;
+  }
+  schedulePoolTimer(room);
+  queueBroadcast(room);
+}
+function lateJoinMatch(conn, room, party) {
+  const fresh = party.filter((id) => !room.players.has(id));
+  if (!fresh.length) { queueBroadcast(room); return; }
+  room.groups = room.groups || [];
+  room.groups.push(fresh.slice());
+  /* Squad: aakhri squad me jagah ho aur party poori fit ho to
+     wahi, warna naya squad — party kabhi tootti nahi. */
+  const counts = {};
+  for (const pl of room.players.values())
+    if (clients.has(pl.id))
+      counts[pl.squad || 0] = (counts[pl.squad || 0] || 0) + 1;
+  let squad = Math.max(0, ...Object.keys(counts).map(Number));
+  if ((counts[squad] || 0) + fresh.length > 4) squad++;
+  const joined = [];
+  for (const id of fresh) {
+    const c = clients.get(id);
+    if (!c) continue;
+    const pl = joinRoom(c, room);
+    pl.alive = true; pl.hp = 200; pl.kills = 0; pl.deaths = 0;
+    pl.knocked = false; pl.bleed = 0; pl.lastHitBy = null;
+    pl.lastAttackerName = ""; pl.lobby = false; pl.hasPos = false;
+    pl.squad = squad;
+    pl.team = room.mode === "tdm"
+      ? (squad === 0 ? "blue" : "red") : "squad" + squad;
+    pl.damageDealt = 0; pl.placement = null; pl.minPlacement = null;
+    const st = statsOf(id); st.matches++;
+    if (room.players.size > 1) st.squadMatches++;
+    bumpPeriod(id, "matches", 1);
+    if (room.players.size > 1) bumpPeriod(id, "squad", 1);
+    joined.push(pl);
+  }
+  if (!joined.length) return;
+  const list = [...room.players.values()].filter((pl) => clients.has(pl.id));
+  const cap = modeCapacity(room.mode);
+  const botFill = Math.max(0, cap - list.length);
+  const spawnLeftSec = Math.max(0,
+    Math.round(((room.spawnJoinUntil || now()) - now()) / 1000) - 5);
+  const players = list.map((pl, i) => ({ id: pl.id, name: pl.name,
+    spawn: i, squad: pl.squad, team: pl.team,
+    avatar: store.avatars[pl.id] || "" }));
+  for (const pl of joined) {
+    const c = clients.get(pl.id);
+    if (c) send(c, { t: "match_start", code: room.code, map: room.map,
+      mode: room.mode, ranked: !!room.ranked, phase: room.phase,
+      state: "started", lateJoin: true,
+      seed: room.seed, startAt: room.startAt, serverTime: now(),
+      hostId: room.hostId, capacity: cap,
+      realPlayers: list.length, players_found: list.length,
+      botFill, totalPlayers: cap,
+      tdmScore: room.tdmScore, tdmTarget: TDM_TARGET, tdmTimeLeft: tdmTimeLeft(room),
+      zone: zoneStateAt(room),
+      spawn_left_sec: spawnLeftSec, players });
+  }
+  /* Baaki clients: naya asli player = ek bot kam, kul 100 hi. */
+  broadcastRoom(room, { t: "player_joined", code: room.code,
+    players: players.filter((pl) =>
+      joined.some((j) => j.id === pl.id)),
+    realPlayers: list.length, botFill,
+    totalPlayers: cap }, conn.playerId);
+  saveStore();
+  adminLog("info", "match " + room.code + " late-join real=" +
+    list.length + " bots=" + botFill);
+}
+/* Squad leader/READY (owner 29 Dec 2026): jisne invite kiya wahi
+   leader (host), sirf leader START kar sakta hai, aur tabhi jab
+   baaki saare online member READY hon. Solo par koi rok nahi.
+   Rok ho to message, warna null. */
+function squadStartBlock(conn) {
+  const room = conn.room;
+  if (!room || room.started || room.kind === "match") return null;
+  const members = [...room.players.values()]
+    .filter((p) => clients.has(p.id));
+  if (members.length <= 1) return null;
+  if (room.hostId !== conn.playerId)
+    return "Only the squad leader can start";
+  const notReady = members.filter(
+    (p) => p.id !== room.hostId && !p.ready);
+  if (notReady.length)
+    return "Waiting for teammates to get ready";
+  return null;
+}
+function findMatch(conn, m) {
+  if (!featureOn("matchmaking")) {
+    send(conn, { t: "error", msg: "Matchmaking is off right now." });
+    return;
+  }
+  const ban = banInfo(conn.playerId);
+  if (ban) {
+    send(conn, { t: "error", code: "banned", msg: banMessage(ban) });
+    return;
+  }
+  const susp = suspendInfo(conn.playerId);
+  if (susp) {
+    send(conn, Object.assign({ t: "error", code: "suspended" },
+      suspendFields(susp)));
+    return;
+  }
+  const squadBlock = squadStartBlock(conn);
+  if (squadBlock) {
+    send(conn, { t: "error", code: "squad_not_ready",
+      msg: squadBlock });
+    return;
+  }
+  const mm = parseMapMode(m, null);
+  const gcModes = gameConfig().modes;
+  if ((mm.mode === "classic" && !gcModes.classic) ||
+      (mm.mode === "tdm" && !gcModes.tdm)) {
+    send(conn, { t: "error", msg: "This mode is off right now." });
+    return;
+  }
+  /* party (squad room, match shuru nahi) saath jayegi */
+  let party = [conn.playerId];
+  if (conn.room && !conn.room.started && conn.room.kind !== "match") {
+    party = [...conn.room.players.keys()].filter((id) => clients.has(id));
+    if (!party.includes(conn.playerId)) party = [conn.playerId];
+  }
+  /* already in forming pool: just re-send state */
+  if (conn.room && conn.room.kind === "match" &&
+      !conn.room.started) {
+    queueBroadcast(conn.room);
+    return;
+  }
+  const cap = modeCapacity(mm.mode);
+  const key = poolKey(mm.mode, mm.ranked, mm.map);
+  let room = waitingMatches.get(key);
+  if (room && room.started) {
+    /* Spawn-island window: asli player ab bhi join, bot ki jagah. */
+    const realNow = [...room.players.values()]
+      .filter((pl) => clients.has(pl.id)).length;
+    if (now() < (room.spawnJoinUntil || 0) &&
+        realNow + party.length <= cap) {
+      lateJoinMatch(conn, room, party);
+      return;
+    }
+    room = null;
+  }
+  if (room && (!rooms.has(room.code) ||
+      room.players.size + party.length > cap))
+    room = null;
+  if (!room) {
+    const mmCfg = matchmakingConfig();
+    const waitMs = mmCfg.waitMinMs +
+      Math.random() * Math.max(0, mmCfg.waitMaxMs - mmCfg.waitMinMs);
+    room = { code: roomCode(), hostId: conn.playerId, map: mm.map,
+      mode: mm.mode, ranked: mm.ranked, phase: "lobby",
+      kind: "match", started: false, startedWith: 0,
+      players: new Map(), seed: (Math.random() * 1e9) | 0, startAt: 0,
+      tdmScore: { blue: 0, red: 0 }, groups: [],
+      poolCreatedAt: now(), poolLastJoinAt: now(),
+      poolWaitMs: Math.round(waitMs),
+      poolDeadlineAt: now() + mmCfg.capMs,
+      queueStartAt: now() + Math.round(waitMs),
+      spectators: new Set() };
+    rooms.set(room.code, room);
+    waitingMatches.set(key, room);
+  }
+  const fresh = party.filter((id) => !room.players.has(id));
+  if (fresh.length) room.groups.push(fresh.slice());
+  for (const id of fresh) {
+    const c = clients.get(id);
+    if (c) joinRoom(c, room);
+  }
+  room.poolLastJoinAt = now();
+  if (room.players.size >= cap) {
+    startMatchRoom(room);
+    return;
+  }
+  schedulePoolTimer(room);
+  queueBroadcast(room);
+  broadcastRoom(room, roomView(room));
+}
+const MATCH_EVENT_KINDS = ["loot_taken", "tdm_point",
+  "vehicle_enter", "vehicle_leave",
+  "vehicle_state", "horse_enter", "horse_leave", "horse_state",
+  "airdrop", "grenade", "emote", "map_pin2", "door", "crate_open"];
+function handleV27(conn, m, room, me) {
+  const uid = conn.playerId;
+  switch (m.t) {
+    case "find_match":
+    case "matchmaking_join": findMatch(conn, m); return true;
+    case "cancel_match":
+    case "matchmaking_cancel":
+    case "cancel_find_match": {
+      if (room && room.kind === "match" && !room.started) {
+        /* Leader cancel kare to squad ke baaki member bhi counting
+           band karein (sirf apni party, pool ke ajnabi nahi). */
+        const grp = (room.groups || []).find((g) => g.includes(uid)) || [];
+        for (const id of grp) {
+          if (id === uid) continue;
+          const c = clients.get(id);
+          if (c && c.room === room) {
+            leaveRoom(c, true);
+            send(c, { t: "match_cancelled", state: "cancelled" });
+          }
+        }
+        leaveRoom(conn, true); /* pool cleanup in leaveRoom */
+        send(conn, { t: "match_cancelled", state: "cancelled" });
+      } else {
+        send(conn, { t: "match_cancelled", state: "cancelled" });
+      }
+      return true;
+    }
+    case "match_event": {
+      if (!room || !me || !room.started) return true;
+      const kind = String(m.kind || "");
+      if (!MATCH_EVENT_KINDS.includes(kind)) return true;
+      if (!rateOk(conn, "mevent", 30)) return true;
+      const data = (m.data && typeof m.data === "object") ? m.data : {};
+      if (JSON.stringify(data).length > 4096) return true;
+      if (kind === "loot_taken") {
+        const lootId = String(data.lootId || "").slice(0, 64);
+        if (!lootId) return true;
+        room.lootTaken = room.lootTaken || new Set();
+        if (room.lootTaken.has(lootId)) {
+          send(conn, { t: "match_event", kind: "loot_denied",
+            from: uid, data: { lootId } });
+          return true;
+        }
+        room.lootTaken.add(lootId);
+      }
+      if (kind === "vehicle_enter" || kind === "horse_enter") {
+        const vid = String(data.id || "").slice(0, 64);
+        room.vehicles = room.vehicles || {};
+        if (vid && room.vehicles[vid] && room.vehicles[vid] !== uid) {
+          send(conn, { t: "match_event", kind: "vehicle_denied",
+            from: uid, data: { id: vid } });
+          return true;
+        }
+        if (vid) room.vehicles[vid] = uid;
+      }
+      if (kind === "vehicle_leave" || kind === "horse_leave") {
+        const vid = String(data.id || "").slice(0, 64);
+        if (room.vehicles && room.vehicles[vid] === uid)
+          delete room.vehicles[vid];
+      }
+      if (kind === "tdm_point") {
+        /* Bot-involved kill ka point: player kill apni team ka,
+           bot-vs-bot sirf host. Rate + samay plausibility. */
+        if (room.mode !== "tdm" || room.phase === "finished")
+          return true;
+        const team = String(data.team || "");
+        if (!["blue", "red"].includes(team)) return true;
+        const isHost = room.hostId === uid;
+        if (!isHost && me.team !== team) return true;
+        if (!rateOk(conn, "tdmpoint", 2)) return true;
+        const elapsed = (now() - (room.startedAt || now())) / 1000;
+        const total = room.tdmScore.blue + room.tdmScore.red;
+        if (total > 4 + elapsed / 2) return true;
+        room.tdmScore[team]++;
+        broadcastRoom(room, { t: "tdm_score",
+          tdmScore: room.tdmScore, tdmTarget: TDM_TARGET, tdmTimeLeft: tdmTimeLeft(room) });
+        if (room.tdmScore[team] >= TDM_TARGET)
+          finishTdm(room, team);
+        return true;
+      }
+      if (kind === "map_pin2" && room.kind === "match") {
+        /* squad pin: dushman squad ko nahi (29 Dec fix) */
+        const pkt = { t: "match_event", kind, from: uid,
+          fromName: conn.name, data };
+        room.players.forEach((pp) => {
+          if (pp.id !== uid && (pp.squad || 0) === (me.squad || 0))
+            send(clients.get(pp.id), pkt);
+        });
+        return true;
+      }
+      broadcastRoom(room, { t: "match_event", kind, from: uid,
+        fromName: conn.name, data }, uid);
+      return true;
+    }
+    case "match_result": {
+      /* match khatam: placement/kills/damage server cap ke saath
+         stats me judte hain, ek room ka result ek hi baar. */
+      if (!rateOk(conn, "mresult", 2)) return true;
+      const code = String(m.code || (room && room.code) || "").slice(0, 12);
+      const key = uid + "|result|" + code;
+      if (!code || store.claims[key]) {
+        send(conn, { t: "error", msg: "Result already recorded" });
+        return true;
+      }
+      /* Anti-cheat plausibility (28 Dec): client result seedha
+         nahi mana jata. Room/server ke asal record se cap:
+         kills capacity+samay se, damage kills+samay se,
+         placement bache dushman squad/team aur mare par server
+         min-placement se chhota nahi, survive match samay se.
+         Ek room ka result ek hi baar (claims key upar). */
+      const rroom = (room && room.code === code) ? room
+        : rooms.get(code);
+      const meP = rroom ? rroom.players.get(uid) : null;
+      const mode = rroom ? rroom.mode
+        : (MODES.includes(String(m.mode || "")) ? String(m.mode)
+          : "classic");
+      const cap = modeCapacity(mode);
+      const elapsedSec = rroom && rroom.startedAt
+        ? Math.max(0, (now() - rroom.startedAt) / 1000)
+        : Math.max(0, Math.min(2400, (Number(m.surviveMin) || 0) * 60));
+      let adjusted = false;
+      const clampAdj = (v, lo, hi) => {
+        const c = Math.max(lo, Math.min(hi, v));
+        if (c !== v) adjusted = true;
+        return c;
+      };
+      const maxKills = mode === "tdm"
+        ? Math.min(TDM_TARGET + 20, 4 + Math.floor(elapsedSec / 3))
+        : Math.min(cap - 1, 3 + Math.floor(elapsedSec / 4));
+      let kills = clampAdj(m.kills | 0, 0, maxKills);
+      if (meP && meP.kills > kills) kills = Math.min(maxKills, meP.kills);
+      const maxDamage = Math.min(20000,
+        kills * 200 + 600, 600 + Math.floor(elapsedSec * 120));
+      let damage = clampAdj(m.damage | 0, 0, maxDamage);
+      if (meP && (meP.damageDealt || 0) > damage)
+        damage = Math.min(maxDamage, Math.round(meP.damageDealt));
+      let placement = clampAdj(m.placement | 0 || cap, 1, cap);
+      if (mode === "tdm") {
+        placement = (rroom && rroom.phase === "finished" && meP)
+          ? meP.placement : clampAdj(placement, 1, 2);
+        if (rroom && rroom.phase !== "finished" && placement === 1 &&
+            rroom.tdmScore && meP &&
+            rroom.tdmScore[meP.team] < TDM_TARGET) {
+          placement = 2; adjusted = true;
+        }
+      } else if (rroom && meP) {
+        const enemySquads = new Set();
+        rroom.players.forEach((pp) => {
+          if (pp.alive && pp.id !== uid &&
+              (pp.squad || 0) !== (meP.squad || 0))
+            enemySquads.add(pp.squad || 0);
+        });
+        let minPlacement = 1 + enemySquads.size;
+        if (!meP.alive && meP.minPlacement)
+          minPlacement = Math.max(minPlacement, meP.minPlacement);
+        if (rroom.winnerId && rroom.winnerId !== uid)
+          minPlacement = Math.max(minPlacement, 2);
+        if (placement < minPlacement) {
+          placement = Math.min(cap, minPlacement);
+          adjusted = true;
+        }
+      }
+      const survive = clampAdj(Number(m.surviveMin) || 0, 0,
+        Math.min(40, elapsedSec / 60 + 1));
+      const headshots = clampAdj(m.headshots | 0, 0, kills);
+      const revives = clampAdj(m.revives | 0, 0,
+        Math.min(20, 2 + Math.floor(elapsedSec / 20)));
+      const rifleKills = clampAdj(m.rifleKills | 0, 0, kills);
+      store.claims[key] = now();
+      const st = statsOf(uid);
+      st.kills += kills; st.damage += damage;
+      st.headshots += headshots;
+      st.revives += revives;
+      st.rifleKills += rifleKills;
+      st.surviveMin += survive;
+      if (placement === 1) st.wins++;
+      if (placement <= 10) st.top10++;
+      const gc = gameConfig();
+      /* Rank points sirf asal ranked Classic par. */
+      const rankPts = (rroom && rroom.ranked)
+        ? kills * gc.rank.kill_points +
+          (placement === 1 ? gc.rank.win_points
+            : placement <= 10 ? gc.rank.top10_points : 0)
+        : 0;
+      st.rankPoints += rankPts;
+      bumpPeriod(uid, "kills", kills);
+      bumpPeriod(uid, "damage", damage);
+      bumpPeriod(uid, "survive", Math.round(survive));
+      if (placement === 1) bumpPeriod(uid, "wins", 1);
+      if (placement <= 10) bumpPeriod(uid, "top10", 1);
+      bumpPeriod(uid, "revives", revives);
+      bumpPeriod(uid, "headshots", headshots);
+      bumpPeriod(uid, "rifleKills", rifleKills);
+      /* coin/xp reward game config se (admin editor), phir
+         /admin/control reward multipliers lagte hain */
+      const mr = gc.matchReward;
+      const mult = gameControl().rewards || {};
+      const coinMult = Number.isFinite(Number(mult.coinMultiplier))
+        ? Number(mult.coinMultiplier) : 1;
+      const xpMult = Number.isFinite(Number(mult.xpMultiplier))
+        ? Number(mult.xpMultiplier) : 1;
+      const rewardCoins = Math.round((mr.participation_coins +
+        kills * mr.kill_coins +
+        (placement === 1 ? mr.win_coins
+          : placement <= 10 ? mr.top10_coins : 0)) * coinMult);
+      const rewardXp = Math.round((mr.participation_xp +
+        kills * mr.kill_xp +
+        (placement === 1 ? mr.win_xp
+          : placement <= 10 ? mr.top10_xp : 0)) * xpMult);
+      grantReward(uid, { coins: rewardCoins, xp: rewardXp });
+      const pass = passStateOf(uid);
+      pass.sp += 100 + kills * 10;
+      pass.level = Math.min(passConfig().levels,
+        Math.floor(pass.sp / 1000) + 1);
+      /* last match ke saathi (team overlay ke liye) */
+      if (room) {
+        store.lastMatch[uid] = [...room.players.values()]
+          .filter((p) => p.id !== uid)
+          .map((p) => ({ id: p.id, name: p.name,
+            online: clients.has(p.id),
+            avatar: store.avatars[p.id] || "" })).slice(0, 20);
+      }
+      v27Store();
+      if (!Array.isArray(store.matchHistory[uid]))
+        store.matchHistory[uid] = [];
+      store.matchHistory[uid].unshift({
+        placement, kills, damage,
+        mode: String((room && room.mode) || m.mode || "classic"),
+        rank_points: rankPts, at: Math.floor(now() / 1000) });
+      store.matchHistory[uid] = store.matchHistory[uid].slice(0, 30);
+      saveStore();
+      send(conn, { t: "match_result_ok", rewardCoins, rewardXp,
+        coinMultiplier: coinMult, xpMultiplier: xpMult,
+        rankPoints: rankPts, placement, kills, damage,
+        mode, ranked: !!(rroom && rroom.ranked),
+        validated: true, adjusted });
+      sendProgress(conn);
+      return true;
+    }
+    case "progress_get": sendProgress(conn); return true;
+    case "get_player_profile": {
+      const targetName = String(m.target_name || "");
+      let targetUid = null;
+      for (const [uid2, pl] of Object.entries(store.players || {}))
+        if (pl && (pl.name === targetName || pl.gaming_uid === String(m.target_uid || ""))) targetUid = uid2;
+      if (!targetUid) { send(conn, { t: "player_profile", profile: {
+        name: targetName, uid: String(m.target_uid || ""), level: 1,
+        ed: 0, likes: 4, bio: "" } }); return true; }
+      const st = statsOf(targetUid);
+      const pl = store.players[targetUid] || {};
+      send(conn, { t: "player_profile", profile: {
+        name: pl.name || targetName,
+        uid: pl.gaming_uid || gamingUidOf(targetUid) || "",
+        level: st.level || 1,
+        ed: st.deaths > 0 ? Math.round((st.kills / st.deaths) * 100) / 100 : st.kills,
+        likes: 4 + (((store.profileLikes || {})[targetUid]) || 0),
+        bio: pl.bio || "" } });
+      return true;
+    }
+    case "like_player": {
+      // Result screen LIKE: once per match per player, no self-like.
+      const targetName = String(m.target_name || "");
+      let targetUid = null;
+      for (const [uid2, pl] of Object.entries(store.players || {}))
+        if (pl && (pl.name === targetName || pl.gaming_uid === String(m.target_uid || ""))) targetUid = uid2;
+      if (!targetUid || targetUid === uid) {
+        send(conn, { t: "like_result", ok: false, msg: "CANNOT LIKE" }); return true;
+      }
+      store.likesGiven = store.likesGiven || {};
+      const lkey = uid + "|" + String(m.match_id || "match") + "|" + targetUid;
+      if (store.likesGiven[lkey]) {
+        send(conn, { t: "like_result", ok: false, msg: "ALREADY LIKED" }); return true;
+      }
+      store.likesGiven[lkey] = Date.now();
+      store.profileLikes = store.profileLikes || {};
+      store.profileLikes[targetUid] = (store.profileLikes[targetUid] || 0) + 1;
+      saveStore();
+      send(conn, { t: "like_result", ok: true, target_name: targetName,
+        profile_likes: 4 + store.profileLikes[targetUid] });
+      return true;
+    }
+    case "welcome_claim": {
+      /* Welcome reward server-authoritative: pehle hello par queue
+         hua welcome mail yahin balanceOf me claim hota hai (game
+         local grant nahi karega — double grant rok). Queue na ho
+         aur claim bhi na hua ho to seedha grant. */
+      const w = gameConfig().welcome;
+      if (!w || (!w.coins && !w.granite && !w.item_id)) {
+        send(conn, { t: "welcome_result", ok: false, msg: "NO WELCOME REWARD" });
+        return true;
+      }
+      v27Store();
+      const wkey = uid + "|welcome";
+      const pending = pendingRewards(uid)
+        .filter((r) => r.scheduledMailId === "welcome");
+      if (!pending.length && store.claims[wkey]) {
+        send(conn, { t: "welcome_result", ok: false, msg: "ALREADY CLAIMED" });
+        return true;
+      }
+      let coins = 0, granite = 0, itemId = "";
+      if (pending.length) {
+        for (const r of pending) {
+          r.claimed = true; r.claimedAt = now();
+          if (r.currency === "coins") coins += r.amount || 0;
+          if (r.currency === "sCoins") granite += r.amount || 0;
+          if (r.itemId) itemId = r.itemId;
+        }
+      } else {
+        coins = w.coins || 0; granite = w.granite || 0;
+        itemId = w.item_id || "";
+      }
+      store.claims[wkey] = now();
+      grantReward(uid, { coins, granite });
+      if (itemId)
+        grantOwnedItem(uid, itemId, null, "WELCOME", 1);
+      saveStore();
+      send(conn, { t: "welcome_result", ok: true,
+        reward: { coins, granite, item_id: itemId } });
+      sendProgress(conn);
+      return true;
+    }
+    case "daily_login_claim": {
+      const r = claimDailyLogin(uid);
+      send(conn, Object.assign({ t: "daily_login_result" }, r,
+        { daily_login: dailyLoginView(uid) }));
+      if (r.ok) sendProgress(conn);
+      return true;
+    }
+    case "missions_get":
+      send(conn, { t: "missions", missions: missionsView(uid) });
+      return true;
+    case "mission_claim": {
+      if (!gcFeature("missions")) {
+        send(conn, { t: "claim_result", ok: false,
+          msg: "MISSIONS ARE OFF" });
+        return true;
+      }
+      const def = effectiveMissions()
+        .find((d) => d.id === String(m.id || ""));
+      if (!def) { send(conn, { t: "error", msg: "Unknown mission" }); return true; }
+      const key = claimKey(uid, def.id, def.period);
+      if (store.claims[key]) {
+        send(conn, { t: "claim_result", ok: false, id: def.id,
+          msg: "ALREADY CLAIMED" });
+        return true;
+      }
+      if (missionValue(uid, def) < def.target) {
+        send(conn, { t: "claim_result", ok: false, id: def.id,
+          msg: "NOT COMPLETE" });
+        return true;
+      }
+      store.claims[key] = now();
+      grantReward(uid, def.reward);
+      send(conn, { t: "claim_result", ok: true, id: def.id,
+        reward: def.reward });
+      send(conn, { t: "missions", missions: missionsView(uid) });
+      sendProgress(conn);
+      return true;
+    }
+    case "pass_get": {
+      send(conn, { t: "pass_info",
+        pass: progressView(uid).pass, pass_config: passConfig() });
+      return true;
+    }
+    case "pass_claim": {
+      if (!gcFeature("pass")) {
+        send(conn, { t: "claim_result", ok: false,
+          msg: "PASS IS OFF" });
+        return true;
+      }
+      const cfg = passConfig();
+      const level = m.level | 0;
+      const track = (m.track === "excl" || m.track === "premium" ||
+        m.track === "exclusive") ? "excl" : "free";
+      const pass = passStateOf(uid);
+      if (level < 1 || level > cfg.levels || level > pass.level) {
+        send(conn, { t: "claim_result", ok: false, msg: "LEVEL LOCKED" });
+        return true;
+      }
+      if (track === "excl" && !pass.premium) {
+        send(conn, { t: "claim_result", ok: false, msg: "PASS NOT UPGRADED" });
+        return true;
+      }
+      const key = passClaimKey(uid, cfg.season_id, track, level);
+      const legacyKey = uid + "|pass|" + track + "|" + level;
+      if (store.claims[key] ||
+          (cfg.season_id === "season_01" && store.claims[legacyKey])) {
+        send(conn, { t: "claim_result", ok: false, msg: "ALREADY CLAIMED" });
+        return true;
+      }
+      const row = cfg.rewards.find((r) => r.level === level);
+      const reward = row
+        ? (track === "excl" ? row.premium : row.free)
+        : { type: "none", amount: 0 };
+      if (!reward || reward.type === "none") {
+        send(conn, { t: "claim_result", ok: false, msg: "NO REWARD" });
+        return true;
+      }
+      store.claims[key] = now();
+      grantPassReward(uid, reward);
+      send(conn, { t: "claim_result", ok: true, reward,
+        passLevel: level, track });
+      sendProgress(conn);
+      return true;
+    }
+    case "pass_upgrade": {
+      /* premium_price GRANITE balance se (config se; default 899) —
+         payment setup skip hai (owner), GRANITE kharidna band hai,
+         balance se upgrade chalta hai. Premium current season ka. */
+      if (!gcFeature("pass")) {
+        send(conn, { t: "claim_result", ok: false,
+          msg: "PASS IS OFF" });
+        return true;
+      }
+      const cfg = passConfig();
+      const pass = passStateOf(uid);
+      if (pass.premium) {
+        send(conn, { t: "claim_result", ok: false, msg: "ALREADY UPGRADED" });
+        return true;
+      }
+      const bal = balanceOf(uid);
+      if (bal.granite < cfg.premium_price) {
+        send(conn, { t: "claim_result", ok: false,
+          msg: "NOT ENOUGH GRANITE" });
+        return true;
+      }
+      bal.granite -= cfg.premium_price; pass.premium = true;
+      pass.season_id = cfg.season_id; saveStore();
+      send(conn, { t: "claim_result", ok: true, upgraded: true });
+      sendProgress(conn);
+      return true;
+    }
+    case "store_buy": {
+      if (!featureOn("store") || !gcFeature("store")) {
+        send(conn, { t: "buy_result", ok: false, msg: "STORE IS OFF" });
+        return true;
+      }
+      const item = (store.catalogItems || []).find((it) =>
+        it && it.id === String(m.itemId || "") && it.active !== false);
+      if (!item) {
+        send(conn, { t: "buy_result", ok: false, msg: "ITEM NOT FOUND" });
+        return true;
+      }
+      const bal = balanceOf(uid);
+      const cur = item.currency === "sCoins" ? "granite" : "coins";
+      const price = storeSalePrice(item.price);
+      /* pehle se owned item dobara kharidne par paisa nahi katega
+         (double-tap / dobara buy par double charge rok, 29 Dec) */
+      const ownedNow = ownedOf(uid);
+      const ownedSection =
+        String(item.section || "inventory_items").slice(0, 40);
+      if (Array.isArray(ownedNow[ownedSection]) &&
+          ownedNow[ownedSection].some((x) => x && x.id === item.id)) {
+        send(conn, { t: "buy_result", ok: true, itemId: item.id,
+          name: item.name, section: ownedSection, price: 0,
+          alreadyOwned: true });
+        sendProgress(conn);
+        return true;
+      }
+      if (bal[cur] < price) {
+        send(conn, { t: "buy_result", ok: false,
+          msg: cur === "granite" ? "NOT ENOUGH GRANITE" : "NOT ENOUGH COINS" });
+        return true;
+      }
+      bal[cur] -= price;
+      const o = ownedOf(uid);
+      const section = String(item.section || "inventory_items").slice(0, 40);
+      if (!Array.isArray(o[section])) o[section] = [];
+      if (!o[section].some((x) => x && x.id === item.id))
+        o[section].push({ id: item.id, name: item.name,
+          category: item.type, rarity: item.rarity,
+          iconUrl: item.iconUrl || "", modelUrl: item.modelUrl || "" });
+      saveStore();
+      send(conn, { t: "buy_result", ok: true, itemId: item.id,
+        name: item.name, section, price });
+      sendProgress(conn);
+      return true;
+    }
+    case "granite_pack": {
+      /* Payment setup owner ne skip kiya hai — pack abhi nahi khulta,
+         nakli success bhi nahi dikhega. */
+      send(conn, { t: "buy_result", ok: false,
+        msg: "PURCHASE COMING SOON" });
+      return true;
+    }
+    case "balance_init": {
+      /* Pehli baar purana balance server par migrate hota hai;
+         uske baad server hi asal balance hai (hack rok). */
+      const bal = balanceOf(uid);
+      if (!bal.init) {
+        bal.coins = Math.max(0, Math.min(10000000, m.coins | 0));
+        bal.granite = Math.max(0, Math.min(1000000, m.granite | 0));
+        bal.init = true; saveStore();
+      }
+      sendProgress(conn);
+      return true;
+    }
+    case "owned_sync": {
+      const incoming = (m.owned && typeof m.owned === "object" &&
+        !Array.isArray(m.owned)) ? m.owned : {};
+      if (JSON.stringify(incoming).length > 200000) return true;
+      const o = ownedOf(uid);
+      for (const k of Object.keys(incoming).slice(0, 32)) {
+        if (!/^[a-z_]{1,40}$/.test(k) || !Array.isArray(incoming[k]))
+          continue;
+        const cur = Array.isArray(o[k]) ? o[k] : [];
+        const ids = new Set(cur.map((x) => x && x.id));
+        for (const it of incoming[k].slice(0, 200))
+          if (it && typeof it === "object" && it.id && !ids.has(it.id))
+            cur.push(it);
+        o[k] = cur.slice(0, 500);
+      }
+      if (typeof m.skinColor === "number") o.skin_color_index = m.skinColor | 0;
+      if (typeof m.equippedEmote === "string")
+        o.equipped_emote = m.equippedEmote.slice(0, 40);
+      /* Equip selection server par (28 Dec): dusre phone par wahi
+         EQUIPPED dikhe. Sirf chhote slot->id jode, size cap. */
+      if (m.equipped && typeof m.equipped === "object" &&
+          !Array.isArray(m.equipped) &&
+          JSON.stringify(m.equipped).length <= 8000) {
+        v27Store();
+        const eq = {};
+        for (const k of Object.keys(m.equipped).slice(0, 64))
+          if (/^[A-Za-z0-9_ ]{1,48}$/.test(k))
+            eq[k] = String(m.equipped[k] || "").slice(0, 80);
+        store.equipped[uid] = eq;
+      }
+      saveStore();
+      sendProgress(conn);
+      return true;
+    }
+    case "leaderboard_get":
+      send(conn, { t: "leaderboard", rows: leaderboardView(50) });
+      return true;
+    case "player_search": {
+      const q = String(m.query || "").trim().toLowerCase().slice(0, 32);
+      const rows = [];
+      if (q.length >= 2) {
+        const ids = new Set(Object.keys(store.players || {}));
+        for (const k of Object.keys(store.accounts || {})) {
+          const a = store.accounts[k];
+          if (a && a.uid) ids.add(a.uid);
+        }
+        for (const id of ids) {
+          const name = (accountByUid(id) || {}).name ||
+            (store.players[id] || {}).name ||
+            (accountByUid(id) || {}).username || "";
+          const gamingUid = gamingUidOf(id);
+          if (id === q || gamingUid === q ||
+              name.toLowerCase().includes(q)) {
+            const st = statsOf(id);
+            rows.push({ id, gaming_uid: gamingUid, name,
+              online: clients.has(id),
+              level: st.level || 1, avatar: store.avatars[id] || "" });
+            if (rows.length >= 20) break;
+          }
+        }
+      }
+      send(conn, { t: "player_search", rows });
+      return true;
+    }
+    case "community_get":
+      send(conn, { t: "community", rows: communityView(uid),
+        lastMatch: store.lastMatch[uid] || [] });
+      return true;
+    case "spectate": {
+      const target = clients.get(String(m.targetId || ""));
+      if (!target || !target.room || !target.room.started) {
+        send(conn, { t: "error", msg: "Player is not in a match" });
+        return true;
+      }
+      target.room.spectators = target.room.spectators || new Set();
+      target.room.spectators.add(uid);
+      conn.spectating = target.room.code;
+      send(conn, { t: "spectate_started", code: target.room.code,
+        targetId: target.playerId, targetName: target.name,
+        players: [...target.room.players.values()].map((p) => ({
+          id: p.id, name: p.name, hp: Math.round(p.hp),
+          alive: p.alive, squad: p.squad || 0 })) });
+      return true;
+    }
+    case "spectate_stop": {
+      rooms.forEach((r) => { if (r.spectators) r.spectators.delete(uid); });
+      conn.spectating = null;
+      send(conn, { t: "spectate_stopped" });
+      return true;
+    }
+    case "avatar_set": {
+      const av = String(m.avatar || "");
+      /* preset id ya chhoti photo (base64, 60KB cap) */
+      if (av.length > 80000 ||
+          (av && !/^[A-Za-z0-9_\-+/=.:;]+$/.test(av))) {
+        send(conn, { t: "error", msg: "Avatar too large" });
+        return true;
+      }
+      store.avatars[uid] = av; saveStore();
+      send(conn, { t: "avatar_ok", avatar: av });
+      notifyFriendsOf(uid);
+      return true;
+    }
+    case "fcm_register": {
+      const token = String(m.token || "").slice(0, 512);
+      if (token.length >= 20) {
+        store.fcmTokens[uid] = { token, at: now(),
+          platform: String(m.platform || "android").slice(0, 16) };
+        saveStore();
+      }
+      send(conn, { t: "fcm_ok", registered: token.length >= 20 });
+      return true;
+    }
+    case "events_get": {
+      const events = (Array.isArray(store.events) ? store.events : [])
+        .map(eventView).filter((e) => e.live);
+      send(conn, { t: "events", events,
+        notice: gameControl().notice.active ? gameControl().notice : null });
+      return true;
+    }
+    /* ----- in-game mail (28 Dec lobby fix) -----
+       Scheduled/admin mail playerMailbox me queue hota tha par game
+       ko list kabhi milti hi nahi thi. Ab: mail_get = apni mail
+       (reward ke saath) + admin broadcast; mail_claim = ek mail ka
+       reward server balance me (ek hi baar); mail_read/delete. */
+    case "mail_get": {
+      checkScheduledMails();
+      send(conn, { t: "mail_list", messages: mailView(uid) });
+      return true;
+    }
+    case "mail_claim": {
+      const entry = mailboxOf(uid).find(
+        (r) => r && r.id === String(m.id || ""));
+      if (!entry) {
+        send(conn, { t: "mail_claim_result", ok: false,
+          msg: "MAIL NOT FOUND" });
+        return true;
+      }
+      if (entry.claimed) {
+        send(conn, { t: "mail_claim_result", ok: false, id: entry.id,
+          msg: "ALREADY CLAIMED" });
+        return true;
+      }
+      entry.claimed = true; entry.claimedAt = now(); entry.read = true;
+      let coins = 0, granite = 0;
+      if (entry.currency === "coins") coins = entry.amount || 0;
+      if (entry.currency === "sCoins" ||
+          entry.currency === "granite") granite = entry.amount || 0;
+      if (coins || granite) grantReward(uid, { coins, granite });
+      /* item granted by id OR name, resolved to a real owned
+         item in its own section (visible in inventory) */
+      const grantedItem = (entry.itemId || entry.itemName)
+        ? grantOwnedItem(uid, entry.itemId, entry.itemName,
+            "MAIL", 1)
+        : null;
+      saveStore();
+      send(conn, { t: "mail_claim_result", ok: true, id: entry.id,
+        reward: { coins, granite,
+          item_id: grantedItem ? grantedItem.id : "",
+          item_name: grantedItem ? grantedItem.name : "",
+          item_section: grantedItem ? grantedItem.section : "",
+          item: grantedItem },
+        balance: balanceView(uid) });
+      sendProgress(conn);
+      return true;
+    }
+    case "mail_read": {
+      const entry = mailboxOf(uid).find(
+        (r) => r && r.id === String(m.id || ""));
+      if (entry && !entry.read) { entry.read = true; saveStore(); }
+      send(conn, { t: "mail_read_ok", id: String(m.id || "") });
+      return true;
+    }
+    case "mail_delete": {
+      const id = String(m.id || "");
+      const list = mailboxOf(uid);
+      const idx = list.findIndex((r) => r && r.id === id);
+      /* Reward wala bina-claim mail delete nahi hoga (reward na
+         khoye) — pehle claim, phir delete. */
+      if (idx >= 0 && list[idx].claimed === false &&
+          (list[idx].amount > 0 || list[idx].itemId ||
+           list[idx].itemName)) {
+        send(conn, { t: "mail_delete_result", ok: false, id,
+          msg: "CLAIM REWARD FIRST" });
+        return true;
+      }
+      if (idx >= 0) { list.splice(idx, 1); saveStore(); }
+      send(conn, { t: "mail_delete_result", ok: idx >= 0, id });
+      return true;
+    }
+    /* ----- private friend DM (28 Dec) -----
+       Sirf dost ko; dono taraf history server par (pair key),
+       online ho to turant, offline ho to agle dm_history par. */
+    case "dm_send": {
+      const fid = cleanId(m.friendId || m.toId);
+      const text = String(m.text || "").slice(0, 300).trim();
+      if (!fid || fid === uid || !text) return true;
+      if (!(store.friends[uid] || []).includes(fid)) {
+        send(conn, { t: "error", msg: "Only friends can message" });
+        return true;
+      }
+      if (muteInfo(uid)) {
+        send(conn, { t: "error", msg: "You are muted by admin." });
+        return true;
+      }
+      if (!rateOk(conn, "dm", 3)) return true;
+      const entry = { id: crypto.randomBytes(8).toString("hex"),
+        fromId: uid, fromName: conn.name, toId: fid, text,
+        at: now() };
+      const key = dmKey(uid, fid);
+      v27Store();
+      if (!Array.isArray(store.directMessages[key]))
+        store.directMessages[key] = [];
+      store.directMessages[key].push(entry);
+      store.directMessages[key] =
+        store.directMessages[key].slice(-100);
+      saveStore();
+      send(conn, Object.assign({ t: "dm" }, entry));
+      const target = clients.get(fid);
+      if (target) send(target, Object.assign({ t: "dm" }, entry));
+      else pushNotify(fid, "Message from " + conn.name, text);
+      return true;
+    }
+    case "dm_history": {
+      const fid = cleanId(m.friendId || m.toId);
+      const list = fid ? ((store.directMessages || {})[dmKey(uid, fid)]
+        || []) : [];
+      send(conn, { t: "dm_history", friendId: fid || "",
+        messages: list.slice(-50) });
+      return true;
+    }
+    /* ----- coin gift (28 Dec): World Chat GIFT asal -----
+       Apne balance se kat kar dost ko mail reward queue; nakli
+       gift nahi, balance kam ho to saaf mana. */
+    case "gift_coins": {
+      const fid = cleanId(m.friendId || m.toId);
+      const amount = Math.max(0, Math.min(100000, m.amount | 0));
+      if (!fid || fid === uid || amount <= 0 ||
+          !store.players[fid]) {
+        send(conn, { t: "gift_result", ok: false,
+          msg: "PICK A PLAYER" });
+        return true;
+      }
+      const bal = balanceOf(uid);
+      if (bal.coins < amount) {
+        send(conn, { t: "gift_result", ok: false,
+          msg: "NOT ENOUGH COINS" });
+        return true;
+      }
+      bal.coins -= amount;
+      queueReward(fid, { currency: "coins", amount,
+        message: "Gift from " + conn.name,
+        title: "Coin gift", body: conn.name + " sent you " +
+          amount + " coins" });
+      saveStore();
+      send(conn, { t: "gift_result", ok: true, friendId: fid,
+        amount });
+      const target = clients.get(fid);
+      if (target) send(target, { t: "notice",
+        msg: conn.name + " sent you " + amount +
+          " coins — check Mail" });
+      sendProgress(conn);
+      return true;
+    }
+  }
+  return false;
+}
+
+function pushNotify(uid, title, body) {
+  v27Store();
+  const rec = store.fcmTokens[uid];
+  const c = clients.get(uid);
+  if (c) send(c, { t: "push_notice", title, body,
+    msg: body, message: body });
+  let queued = false;
+  if (rec && rec.token) {
+    if (!Array.isArray(store.pushQueue)) store.pushQueue = [];
+    store.pushQueue.push({ uid, title, body, at: now(), sent: false });
+    if (store.pushQueue.length > 500)
+      store.pushQueue = store.pushQueue.slice(-500);
+    saveStore();
+    queued = true;
+  }
+  return { queued, online: !!c };
+}
+/* Admin push (owner 28 Dec 2026 raat): admin app se title+message,
+   sab players ya ek player (UID/naam). Sirf ADMIN_TOKEN se chalta
+   hai, registered FCM tokens par queue hota hai. Asal phone delivery
+   ke liye FCM plugin + Firebase service credential + APK chahiye
+   (approval pending) — tab tak queue + online in-game notice. */
+function resolvePushTarget(who) {
+  const q = String(who || "").trim();
+  if (!q || q.toLowerCase() === "all") return null; /* broadcast */
+  /* internal uid */
+  if (playerExists(q) || clients.has(q)) return q;
+  /* visible 8-digit gaming UID (index + account + player mirror;
+     deleted players do not resolve) */
+  if (/^[0-9]{8}$/.test(q)) {
+    const fromIndex = gamingUidIndex()[q];
+    if (fromIndex && playerExists(fromIndex)) return fromIndex;
+    for (const uid of allPlayerUids())
+      if (gamingUidOf(uid) === q) return uid;
+    return "";
+  }
+  /* nickname / player name / login username, case-insensitive */
+  const lower = q.toLowerCase();
+  for (const uid of allPlayerUids()) {
+    const acc = accountByUid(uid);
+    const names = [(store.players[uid] || {}).name,
+      acc && acc.name, acc && acc.username];
+    if (names.some((n) => n &&
+        String(n).toLowerCase() === lower)) return uid;
+  }
+  return "";
+}
+
+/* ---------- server list: admin Add Server (owner 28 Dec 2026) ----
+   Admin app se naya server add hota hai, game wahi list padhta hai.
+   Secure: list badalna sirf ADMIN_TOKEN se; list me sirf public
+   naam + URL hai, koi secret/token kabhi nahi. Add karne se pehle
+   server khud naye server ka /health + /game-status test karta hai,
+   galat/band URL reject ho jata hai. */
+const https = require("https");
+function serverList() {
+  if (!Array.isArray(store.servers)) store.servers = [];
+  if (!store.servers.length) {
+    store.servers = [
+      { id: "railway", name: "Server 1",
+        url: "https://last-zone-server-production.up.railway.app",
+        enabled: true },
+      { id: "belmo", name: "Server 2",
+        url: "https://last-zone-backup-d132.onbelmo.uk",
+        enabled: true }
+    ];
+  }
+  return store.servers;
+}
+function serverView(s) {
+  return { id: s.id, name: s.name, url: s.url,
+    enabled: s.enabled !== false };
+}
+/* Server mode (owner 28 Dec 2026 raat): player server nahi chunta.
+   AUTO = game khud sab ko ping karke fastest chalu server chunta hai.
+   MANUAL = admin app se owner jo server chune, wahi sab players ke
+   liye chalega. OFF = kisi ka game nahi chalega, boot par hi
+   maintenance popup. Mode sirf ADMIN_TOKEN se badalta hai; game
+   /servers se sirf mode + manualId padhta hai, koi secret nahi. */
+function serverMode() {
+  const m = store.serverMode;
+  if (!m || !["auto", "manual", "off"].includes(m.mode)) {
+    store.serverMode = { mode: "auto", manualId: "" };
+  }
+  if (store.serverMode.mode === "manual" &&
+      !serverList().some((x) => x.id === store.serverMode.manualId &&
+        x.enabled !== false)) {
+    /* Manual chuna server band/delete ho gaya — player atke nahi,
+       mode wapas AUTO (game fastest chalu server le lega). */
+    store.serverMode = { mode: "auto", manualId: "" };
+  }
+  return store.serverMode;
+}
+function cleanServerUrl(raw) {
+  let u = String(raw || "").trim().replace(/\/+$/, "");
+  if (u.startsWith("wss://")) u = "https://" + u.slice(6);
+  if (u.startsWith("ws://")) u = "http://" + u.slice(5);
+  let parsed;
+  try { parsed = new URL(u); } catch (e) { return null; }
+  const local = ["localhost", "127.0.0.1"].includes(parsed.hostname);
+  if (parsed.protocol !== "https:" && !(local && parsed.protocol === "http:"))
+    return null;
+  if (parsed.username || parsed.password) return null;
+  return parsed.origin + (parsed.pathname === "/" ? "" : parsed.pathname);
+}
+function testServerUrl(url, cb) {
+  /* /health par ok:true + version mile tabhi sahi server. */
+  let parsed;
+  try { parsed = new URL(url + "/health"); } catch (e) { return cb(false); }
+  const lib = parsed.protocol === "https:" ? https : http;
+  const req = lib.get(parsed, { timeout: 6000 }, (res) => {
+    let body = "";
+    res.on("data", (d) => { body += d; if (body.length > 65536) req.destroy(); });
+    res.on("end", () => {
+      try {
+        const j = JSON.parse(body);
+        cb(res.statusCode === 200 && j && j.ok === true &&
+          typeof j.version === "string");
+      } catch (e) { cb(false); }
+    });
+  });
+  req.on("timeout", () => { req.destroy(); cb(false); });
+  req.on("error", () => cb(false));
 }
 
 /* ---------- message handling ---------- */
@@ -779,6 +3507,28 @@ function handle(conn, m) {
       conn.close();
       return;
     }
+    const ban = banInfo(id);
+    if (ban) {
+      authFail("hello: banned uid " + id);
+      send(conn, { t: "error", code: "banned", msg: banMessage(ban) });
+      conn.close();
+      return;
+    }
+    const helloSusp = suspendInfo(id);
+    if (helloSusp) {
+      authFail("hello: suspended uid " + id);
+      send(conn, Object.assign({ t: "error", code: "suspended" },
+        suspendFields(helloSusp)));
+      conn.close();
+      return;
+    }
+    if (maintenanceOn()) {
+      const mm = gameControl().maintenance;
+      send(conn, { t: "error", code: "maintenance",
+        msg: mm.message || "Server maintenance. Please try again later." });
+      conn.close();
+      return;
+    }
     const token = String(m.token || "");
     const tokenHash = token.length >= 24 ? sha256(token) : null;
     const sessionAcc = accountForSession(id, m.session);
@@ -814,10 +3564,17 @@ function handle(conn, m) {
     if (old && old !== conn) { old.replaced = true; old.close(); }
     conn.playerId = id;
     const accForName = sessionAcc;
+    /* nickname (acc.name) is display name; login username only
+       as fallback. Registry migration keeps it unique. */
     conn.name = accForName
-      ? accForName.username
+      ? (accForName.name
+          ? uniqueName(accForName.name, id)
+          : accForName.username)
       : uniqueName(m.name, id);
-    claimName(conn.name, id);
+    if (accForName && accForName.name) {
+      accForName.name = conn.name;
+      claimName(conn.name, id);
+    } else if (!accForName) claimName(conn.name, id);
     if (sessionAcc) conn.account = store.uidAccount[id];
     else if (conn.account &&
              store.accounts[conn.account] &&
@@ -830,19 +3587,27 @@ function handle(conn, m) {
       " online now " + clients.size);
     const isFirstSeen = !known;
     store.players[id] = Object.assign({}, known, {
-      name: conn.name, seen: now(),
+      /* account without nickname: mirror stays null */
+      name: accForName ? (accForName.name || null) : conn.name,
+      seen: now(),
       firstSeen: (known && known.firstSeen) || now(),
       tokenHash: tokenHash || (known && known.tokenHash) || null
     });
     if (isFirstSeen && !accForName)
       recordHistory(store.players[id], "first_seen", "guest");
+    if (isFirstSeen) grantWelcomeReward(id);
     saveStore();
     const acc = conn.account ? store.accounts[conn.account] : null;
     send(conn, {
       t: "welcome", playerId: id, name: conn.name, role: ROLE,
       version: VERSION, caps: CAPS, serverTime: now(),
+      suspended: false, suspend_until: null, suspend_reason: "",
+      gaming_uid: acc ? ensureGamingUid(acc) : gamingUidOf(id),
+      nickname: acc ? (acc.name || null) : conn.name,
+      game_config: publicGameConfig(),
       account: acc ? acc.username : null,
       cloud: cloudInfo(acc),
+      worldChat: worldChatView(30),
       friends: friendList(id),
       requests: (store.requests[id] || []).map((fid) => ({
         id: fid, name: (store.players[fid] || {}).name || fid,
@@ -850,6 +3615,10 @@ function handle(conn, m) {
       }))
     });
     notifyFriendsOf(id);
+    { const st = statsOf(id); st.logins++;
+      bumpPeriod(id, "logins", 1); saveStore();
+      send(conn, Object.assign({ t: "progress" }, progressView(id)));
+      send(conn, { t: "missions", missions: missionsView(id) }); }
     if (m.rejoin && m.rejoin.code) {
       const code = String(m.rejoin.code).toUpperCase().slice(0, 6);
       let room = rooms.get(code);
@@ -857,7 +3626,10 @@ function handle(conn, m) {
         const mm = parseMapMode(m.rejoin, null);
         room = {
           code, hostId: id, map: mm.map, mode: mm.mode,
+          ranked: mm.ranked,
+          phase: m.rejoin.matchStarted ? "match" : "lobby",
           started: !!m.rejoin.matchStarted, startedWith: 0,
+          startedAt: now(),
           players: new Map(), seed: (Math.random() * 1e9) | 0,
           startAt: now(), tdmScore: { blue: 0, red: 0 }
         };
@@ -876,6 +3648,7 @@ function handle(conn, m) {
   if (!conn.playerId) { send(conn, { t: "error", msg: "hello first" }); return; }
   const room = conn.room;
   const me = room ? room.players.get(conn.playerId) : null;
+  if (handleV27(conn, m, room, me)) return;
 
   switch (m.t) {
     case "ping":
@@ -883,33 +3656,93 @@ function handle(conn, m) {
       break;
 
     case "name_check": {
-      const want = cleanName(m.name).replace(/\s+/g, "_");
-      const owner = store.names[want.toLowerCase()];
-      send(conn, { t: "name_result", check: true,
-        available: !owner || owner === conn.playerId,
-        name: want });
-      break;
-    }
-    case "set_name": {
-      if (conn.account) {
-        send(conn, { t: "name_result", ok: false,
-          name: store.accounts[conn.account].username,
-          msg: "Your account username is your online name" });
+      /* live typing check; hello-authenticated, rate-limited */
+      if (!rateOk(conn, "name_check", 10)) {
+        send(conn, { t: "name_result", check: true,
+          available: false, reason: "rate_limited",
+          code: "rate_limited", msg: "Too many checks",
+          name: String(m.name || "").trim() });
         break;
       }
-      const final = uniqueName(m.name, conn.playerId);
+      const want = normalizeNickname(m.name);
+      const available = !!want &&
+        !nameTaken(want, conn.playerId);
+      send(conn, { t: "name_result", check: true, available,
+        reason: available ? "available"
+          : (!want ? "invalid" : "taken"),
+        code: available ? null
+          : (!want ? "invalid_name" : "name_taken"),
+        msg: available ? ""
+          : (!want
+            ? "Name must be 3-16 letters, numbers or underscore"
+            : NAME_TAKEN_MSG),
+        name: want || String(m.name || "").trim() });
+      break;
+    }
+    case "set_name":
+    case "set_nickname": {
+      /* nickname change for guest + account (login username
+         unchanged); taken/invalid rejected, old name freed */
+      const want = normalizeNickname(m.name);
+      if (!want) {
+        send(conn, { t: "name_result", ok: false,
+          code: "invalid_name", name: conn.name,
+          msg: "Name must be 3-16 letters, numbers or underscore" });
+        break;
+      }
+      if (nameTaken(want, conn.playerId)) {
+        send(conn, { t: "name_result", ok: false,
+          code: "name_taken", name: conn.name,
+          msg: NAME_TAKEN_MSG });
+        break;
+      }
+      const final = want;
+      /* Pehla nickname FREE hai (account nickname null, ya guest
+         ka auto default GrenytePlayer/N jo usne chuna nahi);
+         uske baad ka change hi price_granite (499) leta hai.
+         Server hi confirm karta hai: kata hua price + bacha
+         granite balance name_result me wapas jata hai. */
+      const accRec = conn.account
+        ? store.accounts[conn.account] : null;
+      const playerRec = store.players[conn.playerId] || {};
+      const currentNick = accRec ? (accRec.name || null)
+        : (playerRec.name || null);
+      const firstNickname = !currentNick ||
+        (!accRec && !playerRec.nicknameChosen &&
+          /^GrenytePlayer\d*$/i.test(currentNick));
+      const sameName = !!currentNick &&
+        final.toLowerCase() === currentNick.toLowerCase();
+      const namePrice = gameConfig().nameChange.price_granite;
+      const charged = (!firstNickname && !sameName)
+        ? namePrice : 0;
+      const bal = balanceOf(conn.playerId);
+      if (charged > 0) {
+        if (bal.granite < charged) {
+          send(conn, { t: "name_result", ok: false,
+            name: conn.name, nickname: currentNick,
+            price_granite: charged, granite: bal.granite,
+            msg: "NOT ENOUGH GRANITE" });
+          break;
+        }
+        bal.granite -= charged;
+      }
       if (final !== conn.name)
         recordHistoryUid(conn.playerId, "name_changed",
-          conn.name + " -> " + final);
+          (currentNick || conn.name) + " -> " + final);
       conn.name = final;
       claimName(final, conn.playerId);
-      if (store.players[conn.playerId])
+      if (store.players[conn.playerId]) {
         store.players[conn.playerId].name = final;
+        store.players[conn.playerId].nicknameChosen = true;
+      }
+      if (accRec) accRec.name = final;
       if (me) me.name = final;
       saveStore();
       send(conn, { t: "name_result", ok: true, name: final,
-        msg: final === cleanName(m.name).replace(/\s+/g, "_")
-          ? "" : "Name taken — you are " + final });
+        nickname: final, price_granite: charged,
+        granite: bal.granite, first_nickname: firstNickname,
+        msg: "" });
+      if (charged > 0) sendProgress(conn);
       if (room) broadcastRoom(room, roomView(room));
       notifyFriendsOf(conn.playerId);
       break;
@@ -978,12 +3811,16 @@ function handle(conn, m) {
 
     /* ----- party / room ----- */
     case "create_room": {
+      if (!featureOn("matchmaking")) {
+        send(conn, { t: "error", msg: "Matchmaking is off right now." });
+        break;
+      }
       if (room) leaveRoom(conn, true);
       const mm = parseMapMode(m, null);
       const r = {
         code: roomCode(), hostId: conn.playerId,
-        map: mm.map, mode: mm.mode,
-        started: false, startedWith: 0,
+        map: mm.map, mode: mm.mode, ranked: mm.ranked,
+        phase: "lobby", started: false, startedWith: 0,
         players: new Map(), seed: (Math.random() * 1e9) | 0,
         startAt: 0, tdmScore: { blue: 0, red: 0 }
       };
@@ -994,6 +3831,10 @@ function handle(conn, m) {
       break;
     }
     case "join_room": {
+      if (!featureOn("matchmaking")) {
+        send(conn, { t: "error", msg: "Matchmaking is off right now." });
+        break;
+      }
       const code = String(m.code || "").toUpperCase().trim();
       const r = rooms.get(code);
       if (!r) { send(conn, { t: "error",
@@ -1023,7 +3864,9 @@ function handle(conn, m) {
       /* back in the lobby after a match; party stays together.
          Leaving a live match alive counts as a death. */
       if (room && me) {
-        if (room.started && me.alive) killPlayer(room, me, null, "LEFT");
+        if (room.started && me.alive && room.phase !== "finished" &&
+            room.winnerId !== me.id)
+          killPlayer(room, me, null, "LEFT");
         me.lobby = true; me.ready = false;
         const allBack = [...room.players.values()].every(
           (p) => p.lobby || !clients.has(p.id));
@@ -1031,10 +3874,52 @@ function handle(conn, m) {
           adminLog("info", "room " + room.code +
             " match ended (all back in lobby)");
           room.started = false;
+          room.phase = "lobby";
+          room.winnerId = null; room.winnerTeam = null;
           room.players.forEach((p) => {
-            p.alive = true; p.hp = 100; p.knocked = false;
-            p.bleed = 0; p.lobby = false;
+            p.alive = true; p.hp = 200; p.knocked = false;
+            p.bleed = 0; p.lobby = false; p.ready = false;
           });
+          /* Squad lobby wapas (owner 29 Dec): match room me ghuli
+             party ko alag party room me lautao, READY reset ke
+             saath — member ko button phir READY dikhega, fresh
+             ready karna hoga. Solo player room se bahar. */
+          if (room.kind === "match") {
+            const grouped = new Set();
+            for (const grp of (room.groups || [])) {
+              const members = grp.filter(
+                (id) => clients.has(id) && room.players.has(id));
+              if (members.length < 2) continue;
+              const party = {
+                code: roomCode(), hostId: members[0],
+                map: room.map, mode: room.mode,
+                ranked: room.ranked, phase: "lobby",
+                started: false, startedWith: 0,
+                players: new Map(),
+                seed: (Math.random() * 1e9) | 0,
+                startAt: 0, tdmScore: { blue: 0, red: 0 }
+              };
+              rooms.set(party.code, party);
+              for (const id of members) {
+                grouped.add(id);
+                const p = room.players.get(id);
+                p.ready = false; p.lobby = false;
+                party.players.set(id, p);
+                clients.get(id).room = party;
+              }
+              broadcastRoom(party, roomView(party));
+            }
+            for (const p of [...room.players.values()]) {
+              if (grouped.has(p.id)) continue;
+              const c = clients.get(p.id);
+              if (c && c.room === room) {
+                c.room = null;
+                send(c, { t: "left_room" });
+              }
+            }
+            rooms.delete(room.code);
+            break;
+          }
         }
         broadcastRoom(room, roomView(room));
       }
@@ -1048,35 +3933,71 @@ function handle(conn, m) {
       if (room && room.hostId === conn.playerId && !room.started) {
         const mm = parseMapMode(m, room);
         room.map = mm.map; room.mode = mm.mode;
+        room.ranked = mm.ranked;
         broadcastRoom(room, roomView(room));
       }
       break;
     }
     case "start_match": {
+      if (!featureOn("matchmaking")) {
+        send(conn, { t: "error", msg: "Matchmaking is off right now." });
+        break;
+      }
       if (!room || room.hostId !== conn.playerId) {
         send(conn, { t: "error", msg: "Only the host can start" }); break;
       }
+      const startBlock = squadStartBlock(conn);
+      if (startBlock) {
+        send(conn, { t: "error", code: "squad_not_ready",
+          msg: startBlock });
+        break;
+      }
       const mm = parseMapMode(m, room);
-      room.map = mm.map; room.mode = mm.mode;
+      room.map = mm.map; room.mode = mm.mode; room.ranked = mm.ranked;
+      initRoom(room);
       room.started = true;
+      room.startedAt = now();
+      room.winnerId = null; room.winnerTeam = null;
+      room.zonePlan = null;
       room.seed = (Math.random() * 1e9) | 0;
       room.startAt = now() + 7000; /* everyone loads, then plane */
       room.tdmScore = { blue: 0, red: 0 };
+      armTdmTimer(room);
+      if (room.mode === "tdm") {
+        room.phase = "match"; room.zoneStartAt = 0;
+        room.spawnJoinUntil = now() + 7000;
+      } else {
+        room.phase = "spawn_island";
+        room.spawnJoinUntil = now() + spawnJoinWindowMs();
+        room.zoneStartAt = room.spawnJoinUntil;
+      }
+      room.phaseAt = now();
       const list = [...room.players.values()]
-        .filter((p) => clients.has(p.id));
+        .filter((pp) => clients.has(pp.id));
       room.startedWith = list.length;
-      list.forEach((p) => {
-        p.alive = true; p.hp = 100; p.kills = 0; p.deaths = 0;
-        p.knocked = false; p.bleed = 0; p.lastHitBy = null;
-        p.lastAttackerName = ""; p.lobby = false; p.team = "blue";
-        p.hasPos = false;
+      const cap = modeCapacity(room.mode);
+      list.forEach((pp) => {
+        pp.alive = true; pp.hp = 200; pp.kills = 0; pp.deaths = 0;
+        pp.knocked = false; pp.bleed = 0; pp.lastHitBy = null;
+        pp.lastAttackerName = ""; pp.lobby = false;
+        pp.squad = 0;
+        pp.team = room.mode === "tdm" ? "blue" : "squad0";
+        pp.hasPos = false; pp.damageDealt = 0;
+        pp.placement = null; pp.minPlacement = null;
+        pp.lastZoneDamageAt = 0;
       });
       broadcastRoom(room, {
         t: "match_start", code: room.code, map: room.map,
-        mode: room.mode, seed: room.seed, startAt: room.startAt,
+        mode: room.mode, ranked: !!room.ranked, phase: room.phase,
+        seed: room.seed, startAt: room.startAt,
         serverTime: now(), hostId: room.hostId,
-        players: list.map((p, i) => ({
-          id: p.id, name: p.name, spawn: i, team: "blue" }))
+        capacity: cap, realPlayers: list.length,
+        botFill: Math.max(0, cap - list.length),
+        totalPlayers: cap, tdmScore: room.tdmScore,
+        tdmTarget: TDM_TARGET, tdmTimeLeft: tdmTimeLeft(room), zone: zoneStateAt(room),
+        players: list.map((pp, i) => ({
+          id: pp.id, name: pp.name, spawn: i, squad: 0,
+          team: pp.team, avatar: store.avatars[pp.id] || "" }))
       });
       list.forEach((p) => recordHistoryUid(p.id, "match_started",
         room.mode + " " + room.map + " room " + room.code +
@@ -1121,8 +4042,15 @@ function handle(conn, m) {
       /* shooter reports a hit on a real player; SERVER applies it */
       if (!room || !me || !me.alive || me.knocked ||
           !rateOk(conn, "hit", 25)) break;
+      if (room.phase === "spawn_island" ||
+          room.phase === "finished") break;
       const target = room.players.get(String(m.targetId || ""));
       if (!target || !target.alive || target.id === conn.playerId) break;
+      /* matchmaking match me apni squad ko goli nahi lagegi
+         (friendly fire band, 29 Dec fix). Party room me purana
+         vyavhaar rakha hai (1v1/custom test wahi par hai). */
+      if (room.kind === "match" &&
+          (target.squad || 0) === (me.squad || 0)) break;
       if (me.hasPos && target.hasPos) {
         const dist = Math.hypot(me.x - target.x, me.z - target.z);
         if (dist > 600) break; /* impossible shot */
@@ -1134,15 +4062,38 @@ function handle(conn, m) {
     }
     case "self_damage": {
       /* bots / zone / fall / own grenade on the victim's phone;
-         SERVER applies it so every phone agrees */
+         SERVER applies it so every phone agrees. Anti-cheat cap
+         cause ke hisab se; zone damage server zone/pos/dps se
+         validate hota hai — andar ho ya zyada bhejo to kata. */
       if (!room || !me || !me.alive || !rateOk(conn, "selfdmg", 30)) break;
+      if (room.phase === "spawn_island" ||
+          room.phase === "finished") break;
       const cause = String(m.cause || "shot").slice(0, 16);
       me.lastAttackerName = String(m.attacker || cause).slice(0, 24);
+      let dmg = num(m.dmg, 0, 200);
+      if (cause === "zone") {
+        const z = zoneStateAt(room);
+        if (!z || now() < (room.zoneStartAt || 0)) break;
+        const px = me.hasPos ? me.x : num(m.x, -4000, 4000);
+        const pz = me.hasPos ? me.z : num(m.z, -4000, 4000);
+        const dist = Math.hypot(px - z.x, pz - z.z);
+        if (dist <= z.r + 5) break; /* zone ke andar: damage nahi */
+        const since = me.lastZoneDamageAt
+          ? Math.min(5, (now() - me.lastZoneDamageAt) / 1000) : 1;
+        const allowed = z.dps * Math.max(since, 0.2) + 2;
+        dmg = Math.min(dmg, allowed);
+        me.lastZoneDamageAt = now();
+        if (dmg <= 0) break;
+      } else {
+        const caps = { shot: 60, melee: 170, grenade: 190,
+          fall: 200, vehicle: 120, horse: 80 };
+        dmg = Math.min(dmg, caps[cause] || 60);
+      }
       const recentKiller = me.lastHitBy &&
         now() - me.lastHitAt < 10000 &&
         ["shot", "melee", "grenade"].includes(cause)
         ? room.players.get(me.lastHitBy) : null;
-      applyDamage(room, me, num(m.dmg, 0, 200), recentKiller, cause,
+      applyDamage(room, me, dmg, recentKiller, cause,
         String(m.weapon || "").slice(0, 20), false,
         (m.x != null && m.z != null)
           ? { x: num(m.x, -4000, 4000), z: num(m.z, -4000, 4000) }
@@ -1155,7 +4106,7 @@ function handle(conn, m) {
       if (!target || !target.alive || !target.knocked) break;
       if (me.hasPos && target.hasPos &&
           Math.hypot(me.x - target.x, me.z - target.z) > 90) break;
-      target.knocked = false; target.bleed = 0; target.hp = 45;
+      target.knocked = false; target.bleed = 0; target.hp = 50;
       broadcastDamage(room, target, { revived: true,
         fromId: conn.playerId, fromName: conn.name });
       broadcastRoom(room, roomView(room));
@@ -1164,18 +4115,20 @@ function handle(conn, m) {
     case "set_hp": {
       /* heal / boost regen / bot-squad revive / TDM respawn */
       if (!room || !me || !rateOk(conn, "sethp", 6)) break;
-      const hp = num(m.hp, 0, 100);
+      const hp = num(m.hp, 0, 200);
       if (!me.alive) {
-        if (room.mode === "tdm" && m.reason === "respawn") {
-          me.alive = true; me.knocked = false; me.bleed = 0; me.hp = 100;
+        if (room.mode === "tdm" && m.reason === "respawn" &&
+            room.phase !== "finished") {
+          me.alive = true; me.knocked = false; me.bleed = 0; me.hp = 200;
           broadcastRoom(room, { t: "player_respawned",
-            id: me.id, name: me.name });
+            id: me.id, name: me.name, team: me.team,
+            tdmScore: room.tdmScore, tdmTarget: TDM_TARGET, tdmTimeLeft: tdmTimeLeft(room) });
           broadcastRoom(room, roomView(room));
         }
         break;
       }
       if (me.knocked && m.reason === "revive") {
-        me.knocked = false; me.bleed = 0; me.hp = Math.max(45, hp);
+        me.knocked = false; me.bleed = 0; me.hp = Math.max(50, hp);
         broadcastDamage(room, me, { revived: true, fromName: "" });
         broadcastRoom(room, roomView(room));
         break;
@@ -1196,19 +4149,12 @@ function handle(conn, m) {
       break;
     }
     case "zone": {
-      if (!room || room.hostId !== conn.playerId ||
-          !rateOk(conn, "zone", 4)) break;
-      const z = m.zone || {};
-      broadcastRoom(room, {
-        t: "zone", zone: {
-          x: num(z.x, -4000, 4000), z: num(z.z, -4000, 4000),
-          r: num(z.r, 0, 4000), tx: num(z.tx, -4000, 4000),
-          tz: num(z.tz, -4000, 4000), tr: num(z.tr, 0, 4000),
-          phase: num(z.phase, 0, 30),
-          mode: String(z.mode || "wait").slice(0, 10),
-          t: num(z.t, 0, 600), dps: num(z.dps, 0, 50)
-        }
-      }, conn.playerId);
+      /* Zone server ka hai: host ki report par bharosa nahi,
+         jawab me server wala zone hi jata hai. */
+      if (!room || !rateOk(conn, "zone", 4)) break;
+      const z = zoneStateAt(room);
+      if (z) send(conn, { t: "zone", zone: z,
+        serverTime: now(), phase: room.phase });
       break;
     }
     case "emote":
@@ -1223,12 +4169,18 @@ function handle(conn, m) {
        only relays offer/answer/ICE inside the same room. Nothing is
        recorded or stored. Bots never appear here. */
     case "voice_signal": {
+      if (!gcFeature("voice")) break;
       if (!room || !me) break;
       const kind = String(m.kind || "");
       if (["join", "offer", "answer", "ice", "leave", "state"]
           .indexOf(kind) < 0) break;
       const target = room.players.get(String(m.to || ""));
       if (!target || target.id === conn.playerId) break;
+      /* matchmaking match me sirf apni squad ko signal — dusri
+         squad (dushman) ko voice signal kabhi nahi (29 Dec fix;
+         party room ek hi squad hai, wahan sab chalega). */
+      if (room.kind === "match" &&
+          (target.squad || 0) !== (me.squad || 0)) break;
       if (!rateOk(conn, "voice", 60)) break;
       let data = m.data && typeof m.data === "object" ? m.data : {};
       if (JSON.stringify(data).length > 16384) break;
@@ -1238,7 +4190,34 @@ function handle(conn, m) {
       });
       break;
     }
-    /* squad map pin: relayed to the rest of the room only */
+    /* ----- team voice audio relay (owner 28 Dec 2026) -----
+       Asal awaaz server se hote hue sirf apni team (usi room ke
+       baaki players) ko jati hai. Dusri team / room ke bahar
+       wale ko kabhi nahi. Audio 16kHz mono int16 PCM, base64.
+       Server kuch record/store nahi karta, bas aage bhejta hai. */
+    case "voice_packet": {
+      if (!gcFeature("voice")) break;
+      if (!room || !me) break;
+      if (!rateOk(conn, "voicepkt", 60)) break;
+      const audio = typeof m.audio === "string" ? m.audio : "";
+      /* 40ms chunk ~1.7KB base64; 24KB cap = kharab packet roko */
+      if (!audio || audio.length > 24576) break;
+      if (!/^[A-Za-z0-9+/=]+$/.test(audio)) break;
+      const pkt = {
+        t: "voice_packet", from: conn.playerId,
+        fromName: conn.name, seq: m.seq | 0,
+        rate: 16000, audio
+      };
+      if (room.kind === "match" && me.squad !== undefined) {
+        room.players.forEach((p) => {
+          if (p.id !== conn.playerId && p.squad === me.squad)
+            send(clients.get(p.id), pkt);
+        });
+      } else broadcastRoom(room, pkt, conn.playerId);
+      break;
+    }
+    /* squad map pin: party me sab ko, matchmaking match me sirf
+       apni squad ko — dushman squad ko pin nahi dikhega. */
     case "map_pin": {
       if (!room || !me || !rateOk(conn, "pin", 6)) break;
       const pin = m.clear
@@ -1246,15 +4225,67 @@ function handle(conn, m) {
             clear: true }
         : { t: "map_pin", from: conn.playerId, fromName: conn.name,
             x: num(m.x, -4000, 4000), z: num(m.z, -4000, 4000) };
-      broadcastRoom(room, pin, conn.playerId);
+      if (room.kind === "match") {
+        room.players.forEach((pp) => {
+          if (pp.id !== conn.playerId &&
+              (pp.squad || 0) === (me.squad || 0))
+            send(clients.get(pp.id), pin);
+        });
+      } else broadcastRoom(room, pin, conn.playerId);
       break;
     }
     case "chat": {
-      if (!room || !rateOk(conn, "chat", 3)) break;
+      /* Squad chat: party me sab, match me sirf apni squad/team. */
+      if (!room || !me || !rateOk(conn, "chat", 3)) break;
+      if (muteInfo(conn.playerId)) {
+        send(conn, { t: "error", msg: "You are muted by admin." });
+        break;
+      }
       const text = String(m.text || "").slice(0, 140).trim();
-      if (text) broadcastRoom(room, {
-        t: "chat", id: conn.playerId, name: conn.name, text
-      });
+      if (!text) break;
+      const pkt = { t: "chat", channel: "squad",
+        id: conn.playerId, name: conn.name, text, ts: now() };
+      if (room.kind === "match") {
+        room.players.forEach((pp) => {
+          if ((pp.squad || 0) === (me.squad || 0))
+            send(clients.get(pp.id), pkt);
+        });
+      } else broadcastRoom(room, pkt);
+      break;
+    }
+    case "community_chat": {
+      /* Community tab world se alag channel/history hai. */
+      if (muteInfo(conn.playerId)) {
+        send(conn, { t: "error", msg: "You are muted by admin." });
+        break;
+      }
+      if (!rateOk(conn, "community_chat", 2)) break;
+      const text = String(m.text || "").slice(0, 300).trim();
+      if (text) pushCommunityChat(conn.playerId, conn.name, text);
+      break;
+    }
+    case "community_chat_history": {
+      send(conn, { t: "community_chat_history",
+        messages: communityChatView(50) });
+      break;
+    }
+    case "world_chat": {
+      if (!featureOn("worldChat") || !gcFeature("world_chat")) {
+        send(conn, { t: "error", msg: "World chat is off right now." });
+        break;
+      }
+      if (muteInfo(conn.playerId)) {
+        send(conn, { t: "error", msg: "You are muted by admin." });
+        break;
+      }
+      if (!rateOk(conn, "world_chat", 2)) break;
+      const text = String(m.text || "").slice(0, 300).trim();
+      if (text) pushWorldChat(conn.playerId, conn.name, text, false);
+      break;
+    }
+    case "world_chat_history": {
+      send(conn, { t: "world_chat_history",
+        messages: worldChatView(50) });
       break;
     }
     /* ----- friends ----- */
@@ -1293,6 +4324,8 @@ function handle(conn, m) {
       send(clients.get(fid), {
         t: "friend_request", id: conn.playerId, name: conn.name
       });
+      pushNotify(fid, "Friend request",
+        conn.name + " sent you a friend request");
       send(conn, { t: "notice",
         msg: "Friend request sent to " + store.players[fid].name });
       break;
@@ -1344,8 +4377,12 @@ function handle(conn, m) {
         " -> uid " + fid + " room " + room.code);
       send(target, {
         t: "invite", fromId: conn.playerId, fromName: conn.name,
-        code: room.code, map: room.map, mode: room.mode
+        code: room.code, map: room.map, mode: room.mode,
+        squadCount: room.players.size, squadMax: 4,
+        avatar: (store.avatars || {})[conn.playerId] || ""
       });
+      pushNotify(fid, "Squad invite",
+        conn.name + " invited you to a squad");
       send(conn, { t: "notice", msg: "Invite sent" });
       break;
     }
@@ -1353,6 +4390,7 @@ function handle(conn, m) {
 }
 function onDisconnect(conn) {
   if (!conn.playerId || conn.replaced) return;
+  rooms.forEach((r) => { if (r.spectators) r.spectators.delete(conn.playerId); });
   adminCounters.disconnects++;
   adminLog("info", "disconnect uid " + conn.playerId +
     (conn.room ? " room " + conn.room.code : ""));
@@ -1482,11 +4520,9 @@ class Conn {
 /* ---------- HTTP: health + status page ---------- */
 /* ---------- admin endpoints (v2.2, read-only) ----------
    No password hash/salt, email, googleSub, sessions, reset hash or
-   device token hash is ever included. Stats are extracted from the
-   cloud-save blob only when present (null when absent, never faked).
-   Real save shape: acc.save = {v, save:{coins, sCoins, playerXp,
-   stats:{matches,wins,kills,...}, ...}, layout, view}; level uses
-   the game's own formula min(100, floor(sqrt(playerXp/100))+1). */
+   device token hash is ever included. Balances/stats/inventory
+   come from the real server stores (store.balances / store.stats
+   / store.owned) — never the legacy cloud-save blob. */
 function sendJson(res, obj) {
   res.writeHead(200, { "Content-Type": "application/json" });
   res.end(JSON.stringify(obj));
@@ -1501,32 +4537,34 @@ function pickNum() {
   }
   return null;
 }
-function saveStats(acc) {
-  const out = { level: null, xp: null, wins: null, kills: null,
-    matches: null, coins: null, sCoins: null };
-  const blob = acc && acc.save;
-  if (!blob || typeof blob !== "object") return out;
-  const inner = (blob.save && typeof blob.save === "object")
-    ? blob.save : blob;
-  const stats = (inner.stats && typeof inner.stats === "object")
-    ? inner.stats
-    : ((blob.stats && typeof blob.stats === "object") ? blob.stats : {});
-  const profile = (inner.profile && typeof inner.profile === "object")
-    ? inner.profile
-    : ((blob.profile && typeof blob.profile === "object")
-      ? blob.profile : {});
-  out.xp = pickNum(inner.playerXp, inner.xp, profile.xp, blob.xp,
-    stats.xp);
-  out.level = pickNum(inner.level, profile.level, blob.level);
-  if (out.level === null && out.xp !== null)
-    out.level = Math.min(100, Math.floor(Math.sqrt(out.xp / 100)) + 1);
-  out.wins = pickNum(stats.wins, inner.wins, profile.wins);
-  out.kills = pickNum(stats.kills, inner.kills, profile.kills);
-  out.matches = pickNum(stats.matches, inner.matches);
-  out.coins = pickNum(inner.coins, blob.coins);
-  out.sCoins = pickNum(inner.sCoins, inner.scoins, blob.sCoins,
-    blob.scoins);
-  return out;
+/* Real per-player stats + balance from the server stores.
+   Zeros/level 1 when the player has no entry yet (never the
+   legacy cloud-save numbers). */
+function realStatsView(uid) {
+  v27Store();
+  const st = store.stats[uid] || {};
+  const bal = balanceView(uid);
+  const num = (v) => Number(v) || 0;
+  return { level: num(st.level) || 1, xp: num(st.xp),
+    wins: num(st.wins), kills: num(st.kills),
+    deaths: num(st.deaths), damage: num(st.damage),
+    headshots: num(st.headshots), revives: num(st.revives),
+    matches: num(st.matches), top10: num(st.top10),
+    surviveMin: num(st.surviveMin),
+    squadMatches: num(st.squadMatches),
+    rifleKills: num(st.rifleKills), dmRounds: num(st.dmRounds),
+    logins: num(st.logins), rankPoints: num(st.rankPoints),
+    coins: bal.coins, granite: bal.granite, sCoins: bal.granite,
+    balance: bal, balances: bal,
+    stats: { matches: num(st.matches), wins: num(st.wins),
+      kills: num(st.kills), deaths: num(st.deaths),
+      damage: num(st.damage), headshots: num(st.headshots),
+      revives: num(st.revives), surviveMin: num(st.surviveMin),
+      squadMatches: num(st.squadMatches),
+      rifleKills: num(st.rifleKills), top10: num(st.top10),
+      dmRounds: num(st.dmRounds), logins: num(st.logins),
+      xp: num(st.xp), level: num(st.level) || 1,
+      rankPoints: num(st.rankPoints) } };
 }
 function failuresView() {
   return {
@@ -1543,8 +4581,54 @@ function failuresView() {
 }
 function adminStats() {
   const accs = Object.values(store.accounts);
+  /* Legacy playersInMatch: online clients whose room has started
+     (unchanged, even if that player already returned to lobby).
+     New admin-redesign counts below are a partition of online:
+     players_in_lobby + players_in_ranked + players_in_unranked
+     + players_in_spawn_island === online_players. */
   let playersInMatch = 0;
-  clients.forEach((c) => { if (c.room && c.room.started) playersInMatch++; });
+  let matches_running = 0, matches_waiting = 0;
+  let players_in_ranked = 0, players_in_unranked = 0;
+  let players_in_lobby = 0, players_in_matchmaking = 0;
+  let players_in_party_lobby = 0;
+  let players_in_spawn_island = 0;
+  let real_players_in_matches = 0, bots_in_matches = 0;
+  const matches_by_mode = { classic: 0, tdm: 0, quick: 0,
+    longshot: 0 };
+  rooms.forEach((room) => {
+    if (room.started && room.phase !== "finished") {
+      matches_running++;
+      if (matches_by_mode[room.mode] !== undefined)
+        matches_by_mode[room.mode]++;
+      const cap = modeCapacity(room.mode);
+      const real = Math.min(cap, room.players.size);
+      real_players_in_matches += real;
+      bots_in_matches += Math.max(0, cap - real);
+    } else if (!room.started && room.kind === "match")
+      matches_waiting++;
+  });
+  clients.forEach((c) => {
+    const room = c.room || null;
+    const me = room ? room.players.get(c.playerId) : null;
+    if (room && room.started) playersInMatch++;
+    if (room && room.started && !(me && me.lobby) &&
+        room.phase === "spawn_island") {
+      players_in_spawn_island++;
+    } else if (room && room.started && !(me && me.lobby) &&
+        room.phase !== "finished") {
+      /* Ranked asal protocol flag hai (sirf Classic ranked). */
+      if (room.ranked) players_in_ranked++;
+      else players_in_unranked++;
+    } else {
+      /* main lobby, party room, matchmaking queue, or returned
+         to lobby from a still-running match */
+      players_in_lobby++;
+      if (room && !room.started && room.kind === "match")
+        players_in_matchmaking++;
+      else if (room && !room.started)
+        players_in_party_lobby++;
+    }
+  });
   return {
     ok: true, game: "last-zone", role: ROLE, version: VERSION,
     caps: CAPS,
@@ -1552,22 +4636,76 @@ function adminStats() {
     startedAt, serverTime: now(),
     playersOnline: clients.size,
     playersInMatch,
+    /* --- admin redesign (additive, snake_case) --- */
+    online_players: clients.size,
+    matches_running,
+    matches_waiting,
+    matches_by_mode,
+    real_players_in_matches,
+    bots_in_matches,
+    players_in_ranked,
+    players_in_unranked,
+    ranked_unranked_note: "ranked is a real protocol flag " +
+      "(Classic Ranked toggle in Map Select); TDM/Quick/" +
+      "Longshot and Classic Unranked count as unranked; " +
+      "spawn-island and finished players are counted " +
+      "separately / in lobby",
+    players_in_lobby,
+    players_in_matchmaking,
+    players_in_party_lobby,
+    players_in_lobby_note: "online and not in a started match: " +
+      "main lobby + party room (players_in_party_lobby) + " +
+      "matchmaking queue (players_in_matchmaking) + returned " +
+      "to lobby from a running match",
+    players_in_spawn_island,
+    spawn_island_note: "real server phase tracking: started " +
+      "BR rooms in phase spawn_island (loading + spawn timer) " +
+      "until the plane phase begins",
     lastActivityAt: lastActivityAt(),
     lastHelloAt,
     rooms: rooms.size,
     roomList: [...rooms.values()].map((room) => ({
       code: room.code, mode: room.mode, map: room.map,
+      kind: room.kind || "party",
+      ranked: !!room.ranked,
+      phase: room.phase || (room.started ? "match" : "lobby"),
+      capacity: room.started ? modeCapacity(room.mode) : 4,
+      real_players: room.players.size,
+      bots: room.started
+        ? Math.max(0, modeCapacity(room.mode) - room.players.size)
+        : 0,
+      started_at: room.startedAt || null,
+      phase_label: room.phase === "spawn_island"
+        ? "Spawn Island" : room.phase === "plane" ? "Plane"
+        : room.phase === "finished" ? "Finished"
+        : room.started ? "Ground" : "Lobby",
+      roster: [...room.players.values()].map((pp) => ({
+        name: pp.name, uid: pp.id,
+        gaming_uid: gamingUidOf(pp.id),
+        alive: !!pp.alive, knocked: !!pp.knocked,
+        squad: pp.squad || 0, team: pp.team || null,
+        kills: pp.kills || 0, online: clients.has(pp.id),
+        lobby: !!pp.lobby
+      })),
+      tdmScore: room.tdmScore || null,
       started: !!room.started, players: room.players.size,
+      players_online: [...room.players.keys()]
+        .filter((id) => clients.has(id)).length,
       alive: roomAlive(room), host: room.hostId,
       hostName: (store.accounts[store.uidAccount[room.hostId]] || {})
         .username || (store.players[room.hostId] || {}).name || null
     })),
     registeredAccounts: accs.length,
+    suspendedPlayers: allPlayerUids()
+      .filter((u) => suspendInfo(u)).length,
+    gamingUidNext: store.gamingUidCounter || GAMING_UID_START,
     totalPlayersEver: Object.keys(store.players).length,
     totalPlayersEverNote: "device/guest UIDs that have ever connected " +
       "(includes registered accounts' UIDs); not an install count",
     googleLinked: accs.filter((a) => a && a.googleSub).length,
     cloudSaves: accs.filter((a) => a && a.save).length,
+    economy: economyView(),
+    leaderboard: leaderboardView(50),
     persistent: DATA_FILE.indexOf("/data") === 0,
     memory: process.memoryUsage(),
     node: process.version,
@@ -1584,6 +4722,7 @@ function adminStats() {
 /* save key -> friendly section name (game save uses ownedX keys) */
 const INVENTORY_KEY_MAP = {
   owned: "owned", inventory: "inventory", items: "items",
+  ownedItems: "items",
   characters: "characters", ownedChars: "characters",
   ownedCharacters: "characters", heroes: "heroes",
   pets: "pets", ownedPets: "pets",
@@ -1664,68 +4803,19 @@ function sectionCount(v) {
   }
   return v === null || v === undefined ? 0 : 1;
 }
-function extractInventory(acc) {
+/* Inventory from the real owned store (store.owned[uid]),
+   sanitised + capped — not the legacy cloud-save blob. */
+function extractInventory(uid) {
+  v27Store();
+  const owned = store.owned[uid];
   const inv = {};
-  const blob = acc && acc.save;
-  if (!blob || typeof blob !== "object") return inv;
-  const inner = (blob.save && typeof blob.save === "object")
-    ? blob.save : blob;
-  const containers = [inner, blob,
-    (inner.profile && typeof inner.profile === "object") ? inner.profile : null,
-    (blob.profile && typeof blob.profile === "object") ? blob.profile : null,
-    (inner.inventory && typeof inner.inventory === "object" &&
-     !Array.isArray(inner.inventory)) ? inner.inventory : null,
-    (inner.owned && typeof inner.owned === "object" &&
-     !Array.isArray(inner.owned)) ? inner.owned : null,
-    (blob.owned && typeof blob.owned === "object" &&
-     !Array.isArray(blob.owned)) ? blob.owned : null
-  ].filter(Boolean);
-  for (const key of INVENTORY_KEYS) {
-    for (const c of containers) {
-      if (c === inner.inventory && key === "inventory") continue;
-      if (key in c && c[key] !== null && c[key] !== undefined) {
-        const sec = safeSection(c[key]);
-        const outKey = INVENTORY_KEY_MAP[key] || key;
-        if (sec !== null && sectionCount(sec) > 0 &&
-            sectionCount(inv[outKey]) === 0) { inv[outKey] = sec; break; }
-        if (sec !== null && !(outKey in inv)) inv[outKey] = sec;
-      }
-    }
+  if (!owned || typeof owned !== "object") return inv;
+  for (const k of Object.keys(owned).slice(0, 32)) {
+    if (SENSITIVE_KEY.test(k)) continue;
+    const sec = safeSection(owned[k]);
+    if (sec !== null && sectionCount(sec) > 0)
+      inv[String(k).slice(0, 60)] = sec;
   }
-  /* equipped character/pet/outfit wherever the save keeps them */
-  const eq = {};
-  const eqKeys = { character: ["equippedCharacter", "character",
-      "hero", "equippedHero"],
-    pet: ["equippedPet", "pet"],
-    outfit: ["equippedOutfit", "outfit", "suit", "equippedSuit"],
-    weapon: ["equippedWeapon", "weapon", "gun"],
-    avatar: ["equippedAvatar", "avatar"] };
-  for (const slot of Object.keys(eqKeys)) {
-    for (const c of containers) {
-      let found = false;
-      for (const k of eqKeys[slot]) {
-        if (k in c) {
-          const sv = safeEntry(c[k]);
-          if (sv !== null && sv !== "") { eq[slot] = sv; found = true; break; }
-        }
-      }
-      if (found) break;
-    }
-  }
-  /* wrapper sections (owned:{characters:[...]}) duplicate the
-     top-level sections extracted from them — keep only one copy */
-  for (const wrap of ["owned", "inventory"]) {
-    if (inv[wrap] && typeof inv[wrap] === "object" &&
-        !Array.isArray(inv[wrap]) &&
-        Object.keys(inv[wrap]).some((k) => k in inv && k !== wrap))
-      delete inv[wrap];
-  }
-  for (const k of Object.keys(inv))
-    if (k !== "equipped" && sectionCount(inv[k]) === 0) delete inv[k];
-  if (Object.keys(eq).length)
-    inv.equipped = Object.assign({}, inv.equipped &&
-      typeof inv.equipped === "object" && !Array.isArray(inv.equipped)
-      ? inv.equipped : {}, eq);
   return inv;
 }
 function inventoryCount(inv) {
@@ -1754,10 +4844,14 @@ function adminPlayerView(uid, historyLimit) {
   const lastSeen = guest.seen || null;
   const lastActivityAt = Math.max(lastLoginAt || 0, lastSeen || 0,
     createdAt || 0, firstSeen || 0) || null;
-  const inv = acc ? extractInventory(acc) : {};
+  const inv = extractInventory(uid);
   return Object.assign({
     username: acc ? acc.username : (guest.name || uid),
-    uid, registered: !!acc,
+    uid, gaming_uid: acc ? ensureGamingUid(acc)
+      : gamingUidOf(uid),
+    nickname: acc ? (acc.name || null)
+      : ((store.players[uid] || {}).name || null),
+    registered: !!acc,
     googleLinked: !!(acc && acc.googleSub),
     online: !!conn,
     inMatch: !!(conn && conn.room && conn.room.started),
@@ -1767,39 +4861,1572 @@ function adminPlayerView(uid, historyLimit) {
     roomMap: conn && conn.room ? conn.room.map : null,
     roomStarted: !!(conn && conn.room && conn.room.started),
     lastSeen, createdAt, firstSeen, lastLoginAt,
+    /* snake_case for admin sort/search: created_at is the
+       account creation time, or firstSeen for a guest (guests
+       have no account createdAt, which stays null above);
+       epoch ms or null. gaming_uid + nickname are above. */
+    created_at: createdAt || firstSeen || null,
+    first_seen: firstSeen,
+    last_seen: lastSeen,
     loginCount: acc ? (acc.loginCount || 0) : 0,
     lastActivityAt,
     isNew: !!((createdAt || firstSeen) &&
       now() - (createdAt || firstSeen) < 7 * 24 * 3600 * 1000),
+    banned: !!banInfo(uid),
+    banUntil: banInfo(uid) ? (banInfo(uid).until || null) : null,
+    banReason: banInfo(uid) ? (banInfo(uid).reason || "") : "",
+    suspended: !!suspendInfo(uid),
+    suspend_until: suspendInfo(uid)
+      ? suspendInfo(uid).suspend_until : null,
+    suspend_reason: suspendInfo(uid)
+      ? suspendInfo(uid).reason : "",
+    suspend_remaining_ms: suspendInfo(uid)
+      ? Math.max(0, suspendInfo(uid).suspend_until - now()) : 0,
+    mutedUntil: muteInfo(uid) ? (muteInfo(uid).until || null) : null,
+    pendingRewards: pendingRewards(uid).length,
     hasCloudSave: !!(acc && acc.save),
     saveRev: acc ? (acc.saveRev || 0) : 0,
     saveAt: acc ? (acc.saveAt || null) : null,
     inventory: inv,
     inventoryCount: inventoryCount(inv),
     history: historyView(acc || guest, historyLimit || 50)
-  }, acc ? saveStats(acc) : { level: null, xp: null, wins: null,
-    kills: null, matches: null, coins: null, sCoins: null });
+  }, realStatsView(uid));
 }
 
-function adminPlayers() {
+/* opts (both optional, additive): search = case-insensitive
+   substring over gaming_uid / nickname / username / uid;
+   sort = "oldest" | "newest" by created_at (nulls last).
+   No opts = previous behaviour exactly (online first, then
+   most recent activity; total/count/online over the full list).
+   With search, total/count/online describe the filtered list
+   and total_all/online_all keep the unfiltered numbers. */
+function adminPlayers(opts) {
+  const search = opts && opts.search
+    ? String(opts.search).trim().slice(0, 64) : "";
+  const sort = opts && (opts.sort === "oldest" ||
+    opts.sort === "newest") ? opts.sort : null;
   const uids = new Set();
   for (const key of Object.keys(store.accounts)) {
     const acc = store.accounts[key];
     if (acc && acc.uid) uids.add(acc.uid);
   }
   for (const uid of Object.keys(store.players)) uids.add(uid);
-  const players = [...uids]
+  let players = [...uids]
     .map((uid) => adminPlayerView(uid, 50))
-    .filter(Boolean)
-    .sort((a, b) => {
-      if (a.online !== b.online) return a.online ? -1 : 1;
-      const d = (b.lastActivityAt || 0) - (a.lastActivityAt || 0);
-      if (d) return d;
+    .filter(Boolean);
+  const total_all = players.length;
+  const online_all = players.filter((pl) => pl.online).length;
+  if (search) {
+    const needle = search.toLowerCase();
+    players = players.filter((pl) =>
+      [pl.gaming_uid, pl.nickname, pl.username, pl.uid]
+        .some((v) => v !== null && v !== undefined &&
+          String(v).toLowerCase().includes(needle)));
+  }
+  players.sort((a, b) => {
+    if (sort) {
+      const ta = a.created_at, tb = b.created_at;
+      if (ta === null && tb !== null) return 1;
+      if (tb === null && ta !== null) return -1;
+      if (ta !== null && tb !== null && ta !== tb)
+        return sort === "oldest" ? ta - tb : tb - ta;
       return String(a.username).localeCompare(String(b.username));
-    });
+    }
+    if (a.online !== b.online) return a.online ? -1 : 1;
+    const d = (b.lastActivityAt || 0) - (a.lastActivityAt || 0);
+    if (d) return d;
+    return String(a.username).localeCompare(String(b.username));
+  });
   return { ok: true, version: VERSION, serverTime: now(),
+    economy: economyView(), leaderboard: leaderboardView(50),
     total: players.length, count: players.length,
+    total_all, online_all,
+    search: search || null, sort: sort || "default",
     online: players.filter((pl) => pl.online).length, players };
+}
+
+
+/* ---------- admin broadcast messages (v2.4.0) ----------
+   Owner sends Official Rewards / Event / Official Notice from the
+   GRENYTE Admin app; game clients fetch them publicly.
+   Write/list/delete need ADMIN_TOKEN (env, set on the host only —
+   never in code or in the app). Stored in the persistent store
+   (DATA_FILE), newest kept, capped at 200. */
+const MESSAGE_CATEGORIES = ["rewards", "event", "notice"];
+function cleanMessageCategory(v) {
+  v = String(v || "").toLowerCase().trim()
+    .replace(/^official[\s_-]*/, "").replace(/s$/, "");
+  if (v === "reward") return "rewards";
+  return MESSAGE_CATEGORIES.includes(v) ? v : null;
+}
+function adminTokenOk(req) {
+  const want = process.env.ADMIN_TOKEN || "";
+  if (!want) return false;
+  let got = String(req.headers["x-admin-token"] || "");
+  if (!got) {
+    const auth = String(req.headers["authorization"] || "");
+    if (/^Bearer\s+/i.test(auth)) got = auth.replace(/^Bearer\s+/i, "");
+  }
+  if (!got) return false;
+  const a = crypto.createHash("sha256").update(got).digest();
+  const b = crypto.createHash("sha256").update(want).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+function publicMessages(category, limit) {
+  let list = Array.isArray(store.adminMessages) ? store.adminMessages : [];
+  if (category) list = list.filter((m) => m && m.category === category);
+  return list.slice(-limit).reverse().map((m) => ({
+    id: m.id, category: m.category, title: m.title, body: m.body,
+    createdAt: m.createdAt
+  }));
+}
+function sendJsonStatus(res, code, obj) {
+  res.writeHead(code, { "Content-Type": "application/json" });
+  res.end(JSON.stringify(obj));
+}
+
+
+/* ---------- redeem codes + item catalog (v2.5.0) ----------
+   Owner order 26 Dec 2026: redeem logic lives ONLY on the
+   server, never in the game file. Owner creates a code in
+   GRENYTE Admin (own random code or server-generated) with a
+   coin amount (normal coin / S coin); it is stored HASHED in
+   the persistent store. A player typing that code in the game
+   gets exactly that amount, decided here.
+   Standing rules kept: normal-coin codes are one-time by
+   default (generated = 16 chars), S-coin codes are repeatable
+   by default (generated = 24 chars); the owner may override
+   repeatable/maxUses per code in the admin app. A repeatable
+   code still pays each player only once (redeemedBy uid list)
+   so one player cannot farm it.
+   Catalog: owner adds pet/character/item/object (name, model
+   URL, icon URL, price, rarity, section) from the admin app;
+   the game syncs GET /items on open — no APK rebuild needed.
+   Model/icon files stay on their URL (CDN/host); the server
+   stores only the catalog entry. */
+const REDEEM_CURRENCIES = ["coins", "sCoins"];
+const ITEM_TYPES = ["pet", "character", "item", "object",
+  "weapon", "vehicle", "outfit", "other"];
+const ITEM_RARITIES = ["common", "rare", "epic", "legendary", "mythic"];
+function normCode(c) {
+  return String(c || "").toUpperCase().replace(/[\s-]/g, "");
+}
+function genCode(len) {
+  const abc = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"; /* no 0/O/1/I/L */
+  let raw = "";
+  for (let i = 0; i < len; i++)
+    raw += abc[crypto.randomInt(0, abc.length)];
+  return raw.replace(/(.{4})(?=.)/g, "$1-"); /* grouped display */
+}
+function redeemView(e) {
+  return { id: e.id, hint: e.hint, currency: e.currency,
+    amount: e.amount, repeatable: !!e.repeatable,
+    maxUses: (e.maxUses === undefined ? null : e.maxUses),
+    uses: e.uses || 0, active: e.active !== false,
+    expiresAt: e.expiresAt || null,
+    expired: !!(e.expiresAt && e.expiresAt <= now()),
+    createdAt: e.createdAt };
+}
+function itemView(it) {
+  return { id: it.id, type: it.type, name: it.name,
+    modelUrl: it.modelUrl || "", iconUrl: it.iconUrl || "",
+    price: it.price, currency: it.currency, rarity: it.rarity,
+    section: it.section || "", active: it.active !== false,
+    createdAt: it.createdAt, updatedAt: it.updatedAt };
+}
+function cleanHttpUrl(v) {
+  v = String(v || "").trim().slice(0, 500);
+  if (!v) return "";
+  return /^https?:\/\/[^\s]+$/i.test(v) ? v : null;
+}
+/* small JSON body reader for the v2.5 endpoints */
+function readJsonBody(req, res, cap, cb) {
+  let body = "", tooBig = false;
+  req.on("data", (c) => { body += c;
+    if (body.length > cap) { tooBig = true; req.destroy(); } });
+  req.on("end", () => {
+    if (tooBig) return;
+    let d = null;
+    try { d = JSON.parse(body || "{}"); } catch (e) { d = null; }
+    if (!d || typeof d !== "object" || Array.isArray(d)) {
+      sendJsonStatus(res, 400, { ok: false, error: "bad json" });
+      return;
+    }
+    cb(d);
+  });
+  req.on("error", () => {});
+}
+function adminGate(req, res) {
+  if (!process.env.ADMIN_TOKEN) {
+    sendJsonStatus(res, 503, { ok: false,
+      error: "ADMIN_TOKEN not configured on server",
+      message: "ADMIN_TOKEN not configured on server" });
+    return false;
+  }
+  if (!adminTokenOk(req)) {
+    sendJsonStatus(res, 401, { ok: false,
+      error: "bad admin token", message: "bad admin token" });
+    return false;
+  }
+  return true;
+}
+/* Admin READ gate (stats/players/player/logs/failures): when
+   ADMIN_TOKEN is configured the same token is required as for
+   writes; when it is unset (local dev only) reads stay open so
+   local tooling keeps working. */
+function adminReadGate(req, res) {
+  if (!process.env.ADMIN_TOKEN) return true;
+  if (adminTokenOk(req)) return true;
+  sendJsonStatus(res, 401, { ok: false,
+    error: "bad admin token", message: "bad admin token" });
+  return false;
+}
+
+/* ---------- in-game content update (owner order 29 Dec 2026) ----------
+   PUBG-style small update: game boot par manifest check karta hai,
+   naya content pack (.pck) download karke load_resource_pack se
+   lagata hai — poora APK dobara nahi. Contract:
+   - GET /content-update?have=<installedVersion> (public) ->
+     {ok, update_available, version, notes, size, sha256,
+      mandatory, url, published_at}. have >= version ho to
+     update_available:false.
+   - GET /content-update/pack?v=<version> (public) -> .pck bytes,
+     Content-Length + ETag(sha256); galat/purana v -> 404.
+   - GET /admin/content-update (token) -> current manifest.
+   - POST /admin/content-update?version=N&notes=...&mandatory=1
+     (token) raw .pck body (streaming, max 512 MB) YA JSON
+     {version, notes, mandatory, pack_base64} (chhote pack).
+     version purane se bada hona chahiye (422 warna). Server
+     sha256 khud ginata hai, file DATA_FILE ke bagal persistent
+     volume par content-pack-vN.pck, pichla pack rollback ke
+     liye rakha jata hai (sirf last 2).
+   - DELETE /admin/content-update (token) -> update band
+     (unpublish); game ko update nahi dikhega. File rehti hai.
+   Metadata store.contentUpdate me persist hota hai. */
+const CONTENT_PACK_MAX = 512 * 1024 * 1024;
+function contentPackDir() {
+  return process.env.CONTENT_PACK_DIR || path.dirname(DATA_FILE);
+}
+function contentPackFile(v) {
+  return path.join(contentPackDir(), "content-pack-v" + v + ".pck");
+}
+function contentUpdateMeta() {
+  const m = store.contentUpdate;
+  if (!m || typeof m !== "object" || !m.version) return null;
+  return m;
+}
+function contentUpdateView(have) {
+  const m = contentUpdateMeta();
+  if (!m) return { ok: true, update_available: false, version: 0,
+    notes: "", size: 0, sha256: "", mandatory: false, url: null,
+    published_at: null };
+  const avail = !(Number(have) >= Number(m.version));
+  return { ok: true, update_available: avail,
+    version: Number(m.version), notes: String(m.notes || ""),
+    size: Number(m.size || 0), sha256: String(m.sha256 || ""),
+    mandatory: !!m.mandatory,
+    url: "/content-update/pack?v=" + Number(m.version),
+    published_at: m.published_at || null };
+}
+function publishContentPack(version, notes, mandatory, tmpFile, size, sha) {
+  const dest = contentPackFile(version);
+  fs.mkdirSync(contentPackDir(), { recursive: true });
+  fs.renameSync(tmpFile, dest);
+  const prev = contentUpdateMeta();
+  store.contentUpdate = { version, notes: String(notes || "").slice(0, 500),
+    mandatory: !!mandatory, size, sha256: sha,
+    published_at: now() };
+  saveStore();
+  /* sirf current + pichla pack rakho (rollback), baaki saaf */
+  try {
+    for (const f of fs.readdirSync(contentPackDir())) {
+      const mm = /^content-pack-v(\d+)\.pck$/.exec(f);
+      if (mm && Number(mm[1]) !== version &&
+          (!prev || Number(mm[1]) !== Number(prev.version)))
+        fs.unlinkSync(path.join(contentPackDir(), f));
+    }
+  } catch (e) { /* cleanup best-effort */ }
+  adminLog("info", "content update v" + version + " published (" +
+    size + " bytes)");
+  return contentUpdateView(0);
+}
+function handleContentPackUpload(req, res, query) {
+  const ctype = String(req.headers["content-type"] || "");
+  if (ctype.indexOf("application/json") >= 0) {
+    readJsonBody(req, res, 96 * 1024 * 1024, (d) => {
+      const version = parseInt(d.version, 10);
+      const cur = contentUpdateMeta();
+      if (!Number.isFinite(version) || version <= 0 ||
+          (cur && version <= Number(cur.version))) {
+        sendJsonStatus(res, 422, { ok: false,
+          error: "version must be bigger than current" });
+        return;
+      }
+      let buf = null;
+      try { buf = Buffer.from(String(d.pack_base64 || ""), "base64"); }
+      catch (e) { buf = null; }
+      if (!buf || buf.length < 16 ||
+          buf.toString("latin1", 0, 4) !== "GDPC") {
+        sendJsonStatus(res, 422, { ok: false,
+          error: "not a Godot .pck pack" });
+        return;
+      }
+      const tmp = contentPackFile(version) + ".tmp";
+      fs.mkdirSync(contentPackDir(), { recursive: true });
+      fs.writeFileSync(tmp, buf);
+      const sha = crypto.createHash("sha256").update(buf).digest("hex");
+      sendJson(res, publishContentPack(version, d.notes,
+        d.mandatory, tmp, buf.length, sha));
+    });
+    return;
+  }
+  /* raw streaming upload (bade map pack ke liye) */
+  const version = parseInt(query.get("version"), 10);
+  const cur = contentUpdateMeta();
+  if (!Number.isFinite(version) || version <= 0 ||
+      (cur && version <= Number(cur.version))) {
+    sendJsonStatus(res, 422, { ok: false,
+      error: "version must be bigger than current" });
+    req.resume();
+    return;
+  }
+  fs.mkdirSync(contentPackDir(), { recursive: true });
+  const tmp = contentPackFile(version) + ".tmp";
+  const out = fs.createWriteStream(tmp);
+  const hash = crypto.createHash("sha256");
+  let size = 0, head = Buffer.alloc(0), bad = false;
+  req.on("data", (c) => {
+    size += c.length;
+    if (size > CONTENT_PACK_MAX) { bad = true; req.destroy(); return; }
+    if (head.length < 4) head = Buffer.concat([head, c]).slice(0, 4);
+    hash.update(c);
+    out.write(c);
+  });
+  req.on("end", () => {
+    out.end(() => {
+      if (bad || size < 16 || head.toString("latin1") !== "GDPC") {
+        try { fs.unlinkSync(tmp); } catch (e) {}
+        sendJsonStatus(res, bad ? 413 : 422, { ok: false,
+          error: bad ? "pack too large" : "not a Godot .pck pack" });
+        return;
+      }
+      sendJson(res, publishContentPack(version,
+        query.get("notes") || "",
+        query.get("mandatory") === "1", tmp, size,
+        hash.digest("hex")));
+    });
+  });
+  req.on("error", () => {
+    out.destroy();
+    try { fs.unlinkSync(tmp); } catch (e) {}
+  });
+}
+function serveContentPack(req, res, query) {
+  const m = contentUpdateMeta();
+  const v = parseInt(query.get("v"), 10);
+  if (!m || v !== Number(m.version) ||
+      !fs.existsSync(contentPackFile(v))) {
+    sendJsonStatus(res, 404, { ok: false,
+      error: "no such content pack" });
+    return;
+  }
+  const file = contentPackFile(v);
+  const st = fs.statSync(file);
+  const headers = { "Content-Type": "application/octet-stream",
+    "Content-Length": st.size, "ETag": '"' + m.sha256 + '"',
+    "Cache-Control": "public, max-age=31536000, immutable" };
+  if (String(req.headers["if-none-match"] || "") ===
+      '"' + m.sha256 + '"') {
+    res.writeHead(304, headers); res.end(); return;
+  }
+  res.writeHead(200, headers);
+  if (req.method === "HEAD") { res.end(); return; }
+  fs.createReadStream(file).pipe(res);
+}
+
+/* ---------- billboard photo (admin upload, game fetch) ----------
+   One photo shown on in-game billboards. Zero dependencies, so
+   no server-side resize/compress: the admin app should compress
+   (e.g. max ~1024px wide JPEG) before upload; hard cap 2 MB.
+   Contract:
+   - POST /admin/billboard (x-admin-token / Bearer ADMIN_TOKEN)
+     EITHER JSON {image_base64, content_type:"image/jpeg"|"image/png"}
+     (content_type optional; data: URI prefix tolerated)
+     OR multipart/form-data with file field "photo" (also accepts
+     "image"/"file"), OR raw image/jpeg|image/png body.
+     JPG/PNG only, checked by magic bytes AND declared type
+     (mismatch -> 422, other types -> 422, >2 MB -> 413).
+     -> 200 {ok, has_photo:true, updated_at, url, size, type}
+   - GET /admin/billboard (token) -> same info object.
+   - DELETE /admin/billboard (token) -> photo removed, game
+     falls back to its default; updated_at still bumps.
+   - GET /billboard-info (public) -> {ok, has_photo, updated_at,
+     url, size, type, max_bytes}. url is relative
+     "/billboard-image?v=<updated_at>" (null when no photo);
+     updated_at is epoch ms and strictly increases on EVERY
+     upload and remove, so the game can cache by updated_at and
+     refetch only when it changes.
+   - GET /billboard-image (aliases /billboard.jpg, /billboard.png;
+     public) -> photo bytes, correct Content-Type, ETag (sha256),
+     Last-Modified. With ?v=<current updated_at>: Cache-Control
+     immutable 1y (safe cache-busting). Without/stale v:
+     max-age=60 + must-revalidate, If-None-Match -> 304.
+     No photo -> 404 JSON {ok:false, has_photo:false,...}.
+   Storage: file billboard.jpg|billboard.png next to DATA_FILE
+   (same persistent volume; BILLBOARD_DIR env overrides the dir),
+   metadata {updated_at,size,type,ext,etag} in store.billboard.
+   Both survive restart; writes are tmp-file + rename. */
+const BILLBOARD_MAX_BYTES = 2 * 1024 * 1024;
+const BILLBOARD_BODY_CAP = 4 * 1024 * 1024; /* base64 inflates ~4/3 */
+function billboardDir() {
+  return process.env.BILLBOARD_DIR || path.dirname(DATA_FILE);
+}
+function billboardFile(ext) {
+  return path.join(billboardDir(), "billboard." + ext);
+}
+function sniffImageType(buf) {
+  if (!buf || buf.length < 8) return null;
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff)
+    return "image/jpeg";
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e &&
+      buf[3] === 0x47 && buf[4] === 0x0d && buf[5] === 0x0a &&
+      buf[6] === 0x1a && buf[7] === 0x0a)
+    return "image/png";
+  return null;
+}
+function normImageType(v) {
+  v = String(v || "").toLowerCase().split(";")[0].trim();
+  if (v === "image/jpg") v = "image/jpeg";
+  return v || null;
+}
+function billboardMeta() {
+  const m = store.billboard;
+  if (!m || typeof m !== "object" || Array.isArray(m)) return null;
+  return m;
+}
+/* strictly increasing even for two changes in the same ms, so
+   the game's updated_at cache check can never miss a change */
+function billboardNextTs() {
+  const prev = billboardMeta();
+  const prevTs = prev && Number.isFinite(prev.updated_at)
+    ? prev.updated_at : 0;
+  return Math.max(now(), prevTs + 1);
+}
+function billboardState() {
+  const meta = billboardMeta();
+  if (meta && (meta.type === "image/jpeg" ||
+      meta.type === "image/png")) {
+    const ext = meta.type === "image/png" ? "png" : "jpg";
+    try {
+      const st = fs.statSync(billboardFile(ext));
+      if (st.isFile() && st.size > 0)
+        return { has_photo: true,
+          updated_at: Number.isFinite(meta.updated_at)
+            ? meta.updated_at : Math.round(st.mtimeMs),
+          size: st.size, type: meta.type, ext,
+          etag: meta.etag || null };
+    } catch (e) { /* file gone: report no photo, keep updated_at */ }
+    return { has_photo: false,
+      updated_at: Number.isFinite(meta.updated_at)
+        ? meta.updated_at : null,
+      size: 0, type: null, ext: null, etag: null };
+  }
+  if (!meta) {
+    /* store wiped but photo file survived on the volume:
+       rebuild metadata from the file so it keeps serving */
+    for (const [ext, type] of [["jpg", "image/jpeg"],
+        ["png", "image/png"]]) {
+      try {
+        const buf = fs.readFileSync(billboardFile(ext));
+        if (buf.length && sniffImageType(buf) === type) {
+          const st = fs.statSync(billboardFile(ext));
+          const rebuilt = { updated_at: Math.round(st.mtimeMs),
+            size: buf.length, type, ext,
+            etag: crypto.createHash("sha256").update(buf)
+              .digest("hex") };
+          store.billboard = rebuilt;
+          saveStore();
+          return Object.assign({ has_photo: true }, rebuilt);
+        }
+      } catch (e) { /* no such file */ }
+    }
+  }
+  return { has_photo: false,
+    updated_at: meta && Number.isFinite(meta.updated_at)
+      ? meta.updated_at : null,
+    size: 0, type: null, ext: null, etag: null };
+}
+function billboardInfo() {
+  const s = billboardState();
+  return { ok: true, version: VERSION, serverTime: now(),
+    has_photo: s.has_photo, updated_at: s.updated_at,
+    url: s.has_photo
+      ? "/billboard-image?v=" + s.updated_at : null,
+    size: s.size, type: s.type, max_bytes: BILLBOARD_MAX_BYTES };
+}
+function saveBillboard(buf, type) {
+  const ext = type === "image/png" ? "png" : "jpg";
+  fs.mkdirSync(billboardDir(), { recursive: true });
+  const tmp = billboardFile(ext) + ".tmp-" + process.pid + "-" +
+    crypto.randomBytes(4).toString("hex");
+  fs.writeFileSync(tmp, buf);
+  fs.renameSync(tmp, billboardFile(ext));
+  const other = ext === "png" ? "jpg" : "png";
+  try { fs.unlinkSync(billboardFile(other)); } catch (e) {}
+  store.billboard = { updated_at: billboardNextTs(),
+    size: buf.length, type, ext,
+    etag: crypto.createHash("sha256").update(buf).digest("hex") };
+  flushStore(); /* metadata durable before we answer */
+  audit("billboard_upload", type + " " + buf.length + " bytes");
+  return billboardInfo();
+}
+function deleteBillboard() {
+  for (const ext of ["jpg", "png"]) {
+    try { fs.unlinkSync(billboardFile(ext)); } catch (e) {}
+  }
+  /* keep a tombstone with a bumped updated_at so games holding
+     the old photo learn it was removed and drop to default */
+  store.billboard = { updated_at: billboardNextTs(), size: 0,
+    type: null, ext: null, etag: null };
+  flushStore();
+  audit("billboard_delete", "");
+  return billboardInfo();
+}
+/* raw body reader that drains (not destroys) on oversize so the
+   client reliably receives the 413 instead of a reset socket */
+function readRawBody(req, cap, cb) {
+  const chunks = [];
+  let total = 0, tooBig = false, done = false;
+  req.on("data", (c) => {
+    total += c.length;
+    if (total > cap) { tooBig = true; chunks.length = 0; }
+    else if (!tooBig) chunks.push(c);
+  });
+  req.on("end", () => {
+    if (done) return; done = true;
+    cb(tooBig, tooBig ? null : Buffer.concat(chunks));
+  });
+  req.on("error", () => {
+    if (done) return; done = true;
+    cb(true, null);
+  });
+}
+/* minimal binary-safe multipart parser: returns the photo file
+   part {data, declaredType} or null. Field name "photo"
+   preferred, then "image"/"file", then any part with a filename
+   or an image content type. */
+function parseMultipartPhoto(buf, contentType) {
+  const m = /boundary=(?:"([^"]+)"|([^;]+))/i
+    .exec(String(contentType || ""));
+  if (!m) return null;
+  const delim = Buffer.from("--" + (m[1] || m[2]).trim());
+  const parts = [];
+  let pos = buf.indexOf(delim);
+  while (pos !== -1) {
+    const start = pos + delim.length;
+    if (buf[start] === 0x2d && buf[start + 1] === 0x2d) break;
+    const next = buf.indexOf(delim, start);
+    if (next === -1) break;
+    let part = buf.slice(start, next);
+    if (part[0] === 0x0d && part[1] === 0x0a) part = part.slice(2);
+    if (part.length >= 2 &&
+        part[part.length - 2] === 0x0d &&
+        part[part.length - 1] === 0x0a)
+      part = part.slice(0, part.length - 2);
+    const headEnd = part.indexOf("\r\n\r\n");
+    if (headEnd !== -1) {
+      const head = part.slice(0, headEnd).toString("utf8");
+      const data = part.slice(headEnd + 4);
+      const nameM = /name="([^"]*)"/i.exec(head);
+      const fileM = /filename="([^"]*)"/i.exec(head);
+      const typeM = /content-type:\s*([^\r\n]+)/i.exec(head);
+      parts.push({ name: nameM ? nameM[1] : "",
+        filename: fileM ? fileM[1] : null,
+        declaredType: normImageType(typeM ? typeM[1] : null),
+        data });
+    }
+    pos = next;
+  }
+  const rank = (p) => p.name === "photo" ? 0
+    : (p.name === "image" || p.name === "file" ||
+       p.name === "billboard") ? 1
+    : (p.filename || (p.declaredType &&
+       p.declaredType.indexOf("image/") === 0)) ? 2 : 3;
+  const candidates = parts.filter((p) => p.data.length && rank(p) < 3)
+    .sort((a, b) => rank(a) - rank(b));
+  return candidates.length ? candidates[0] : null;
+}
+function handleBillboardUpload(req, res) {
+  const ct = String(req.headers["content-type"] || "").toLowerCase();
+  readRawBody(req, BILLBOARD_BODY_CAP, (tooBig, body) => {
+    if (tooBig || !body) {
+      sendJsonStatus(res, 413, { ok: false,
+        error: "photo too large (max 2 MB)",
+        max_bytes: BILLBOARD_MAX_BYTES });
+      return;
+    }
+    let data = null, declared = null;
+    if (ct.indexOf("multipart/form-data") === 0) {
+      const part = parseMultipartPhoto(body, ct);
+      if (!part) {
+        sendJsonStatus(res, 422, { ok: false, error:
+          "multipart photo file required (field name: photo)" });
+        return;
+      }
+      data = part.data;
+      declared = part.declaredType ===
+        "application/octet-stream" ? null : part.declaredType;
+    } else if (ct.indexOf("application/json") === 0 ||
+        body[0] === 0x7b /* { */) {
+      let d = null;
+      try { d = JSON.parse(body.toString("utf8")); } catch (e) {}
+      if (!d || typeof d !== "object" || Array.isArray(d)) {
+        sendJsonStatus(res, 422, { ok: false, error:
+          "JSON {image_base64, content_type} required" });
+        return;
+      }
+      let b64 = d.image_base64 || d.image || d.data || d.base64;
+      declared = normImageType(d.content_type || d.contentType ||
+        d.type);
+      if (typeof b64 !== "string" || !b64.trim()) {
+        sendJsonStatus(res, 422, { ok: false, error:
+          "image_base64 required" });
+        return;
+      }
+      b64 = b64.trim();
+      const uri = /^data:([^;,]+);base64,/i.exec(b64);
+      if (uri) {
+        if (!declared) declared = normImageType(uri[1]);
+        b64 = b64.slice(uri[0].length);
+      }
+      b64 = b64.replace(/\s+/g, "");
+      if (b64.length % 4 !== 0 ||
+          !/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) {
+        sendJsonStatus(res, 422, { ok: false,
+          error: "image_base64 is not valid base64" });
+        return;
+      }
+      data = Buffer.from(b64, "base64");
+    } else if (ct.indexOf("image/") === 0 ||
+        ct.indexOf("application/octet-stream") === 0) {
+      data = body;
+      declared = ct.indexOf("application/octet-stream") === 0
+        ? null : normImageType(ct);
+    } else {
+      sendJsonStatus(res, 422, { ok: false, error:
+        "send JSON {image_base64, content_type} or " +
+        "multipart/form-data photo file" });
+      return;
+    }
+    if (!data || !data.length) {
+      sendJsonStatus(res, 422, { ok: false,
+        error: "empty photo" });
+      return;
+    }
+    if (data.length > BILLBOARD_MAX_BYTES) {
+      sendJsonStatus(res, 413, { ok: false,
+        error: "photo too large (max 2 MB)",
+        max_bytes: BILLBOARD_MAX_BYTES, size: data.length });
+      return;
+    }
+    const sniffed = sniffImageType(data);
+    if (!sniffed) {
+      sendJsonStatus(res, 422, { ok: false,
+        error: "only JPG or PNG photo allowed" });
+      return;
+    }
+    if (declared && declared !== "image/jpeg" &&
+        declared !== "image/png") {
+      sendJsonStatus(res, 422, { ok: false,
+        error: "only JPG or PNG photo allowed" });
+      return;
+    }
+    if (declared && declared !== sniffed) {
+      sendJsonStatus(res, 422, { ok: false, error:
+        "content_type " + declared +
+        " does not match photo bytes (" + sniffed + ")" });
+      return;
+    }
+    try {
+      sendJson(res, saveBillboard(data, sniffed));
+    } catch (e) {
+      noteFailure("error", "billboard save failed: " + e.message);
+      sendJsonStatus(res, 500, { ok: false,
+        error: "could not save photo on server" });
+    }
+  });
+}
+function serveBillboardImage(req, res, query) {
+  const s = billboardState();
+  if (!s.has_photo) {
+    res.setHeader("Cache-Control", "no-cache");
+    sendJsonStatus(res, 404, { ok: false, has_photo: false,
+      updated_at: s.updated_at, error: "no billboard photo" });
+    return;
+  }
+  let buf = null;
+  try { buf = fs.readFileSync(billboardFile(s.ext)); }
+  catch (e) { buf = null; }
+  if (!buf || !buf.length) {
+    res.setHeader("Cache-Control", "no-cache");
+    sendJsonStatus(res, 404, { ok: false, has_photo: false,
+      updated_at: s.updated_at, error: "no billboard photo" });
+    return;
+  }
+  const etag = "\"" + crypto.createHash("sha256").update(buf)
+    .digest("hex") + "\"";
+  const v = query.get("v");
+  const cacheControl = (v !== null &&
+      String(s.updated_at) === String(v))
+    ? "public, max-age=31536000, immutable"
+    : "public, max-age=60, must-revalidate";
+  const headers = { "Content-Type": s.type, ETag: etag,
+    "Cache-Control": cacheControl,
+    "X-Content-Type-Options": "nosniff",
+    "Content-Disposition": "inline; filename=\"billboard." +
+      s.ext + "\"" };
+  if (s.updated_at)
+    headers["Last-Modified"] =
+      new Date(s.updated_at).toUTCString();
+  const inm = String(req.headers["if-none-match"] || "");
+  if (inm && (inm === "*" || inm.split(",")
+      .map((x) => x.trim().replace(/^W\//, "")).includes(etag))) {
+    res.writeHead(304, headers);
+    res.end();
+    return;
+  }
+  const ims = Date.parse(String(
+    req.headers["if-modified-since"] || ""));
+  if (!inm && s.updated_at && Number.isFinite(ims) &&
+      Math.floor(s.updated_at / 1000) <= Math.floor(ims / 1000)) {
+    res.writeHead(304, headers);
+    res.end();
+    return;
+  }
+  headers["Content-Length"] = buf.length;
+  res.writeHead(200, headers);
+  res.end(req.method === "HEAD" ? undefined : buf);
+}
+/* ---------- lobby music (admin upload, game fetch) ----------
+   One owner music track replacing the game's default lobby
+   music, plus its playback volume. Mirrors the billboard
+   pattern above. Contract:
+   - POST /admin/lobby-music (x-admin-token / Bearer ADMIN_TOKEN;
+     no/wrong token -> 401, ADMIN_TOKEN unset -> 503)
+     EITHER JSON {audio_base64, content_type, volume}
+     (content_type optional, data: URI prefix tolerated;
+     aliases audio/data/base64 for the payload)
+     OR multipart/form-data with file field "music" (also
+     accepts "audio"/"file") plus optional text field "volume",
+     OR raw audio body (volume via ?volume= query).
+     MP3/OGG/WAV only, checked by magic bytes AND declared type
+     (canonical types audio/mpeg, audio/ogg, audio/wav; common
+     aliases like audio/mp3 / audio/x-wav normalised; mismatch
+     or other type -> 422, invalid base64 -> 422, >10 MB -> 413).
+     volume is a number 0-100 (numeric string accepted, stored
+     rounded to an integer; out of range / not a number -> 422).
+     Volume omitted on upload keeps the previously stored volume
+     (default 30 before anything was ever set). JSON {volume}
+     with NO audio updates the volume only (works with or
+     without a custom track, so the slider needs no re-upload).
+     -> 200 info object (same shape as GET /lobby-music-info).
+   - GET /admin/lobby-music (token) -> same info object.
+   - DELETE /admin/lobby-music (token) -> track removed, game
+     falls back to its default music, volume resets to the
+     default 30; updated_at still bumps. Idempotent.
+   - GET /lobby-music-info (public) -> {ok, has_music,
+     updated_at, url, volume, size, type, max_bytes}. url is
+     relative "/lobby-music-file?v=<updated_at>" (null when no
+     custom track); volume is always present (the stored volume,
+     default 30) so the game can apply it to the default track
+     too; updated_at is epoch ms (null before the first change)
+     and strictly increases on EVERY upload, volume change and
+     remove, so the game can cache by updated_at.
+   - GET /lobby-music-file (public, HEAD too) -> track bytes,
+     correct Content-Type, ETag (sha256), Last-Modified. With
+     ?v=<current updated_at>: Cache-Control immutable 1y. Without
+     or stale v: max-age=60 + must-revalidate, If-None-Match ->
+     304. No custom track -> 404 JSON {ok:false, has_music:false,
+     updated_at, error}.
+   Storage: file lobby-music.mp3|.ogg|.wav next to DATA_FILE
+   (same persistent volume; LOBBY_MUSIC_DIR env overrides the
+   dir), metadata {updated_at,size,type,ext,etag,volume} in
+   store.lobbyMusic. Both survive restart; tmp-file + rename. */
+const LOBBY_MUSIC_MAX_BYTES = 10 * 1024 * 1024;
+const LOBBY_MUSIC_BODY_CAP = 16 * 1024 * 1024; /* base64 ~4/3 */
+const LOBBY_MUSIC_DEFAULT_VOLUME = 30;
+const LOBBY_MUSIC_EXT = { "audio/mpeg": "mp3",
+  "audio/ogg": "ogg", "audio/wav": "wav" };
+function lobbyMusicDir() {
+  return process.env.LOBBY_MUSIC_DIR || path.dirname(DATA_FILE);
+}
+function lobbyMusicFile(ext) {
+  return path.join(lobbyMusicDir(), "lobby-music." + ext);
+}
+function sniffAudioType(buf) {
+  if (!buf || buf.length < 3) return null;
+  if (buf.length >= 12 &&
+      buf.toString("latin1", 0, 4) === "RIFF" &&
+      buf.toString("latin1", 8, 12) === "WAVE")
+    return "audio/wav";
+  if (buf.length >= 4 &&
+      buf.toString("latin1", 0, 4) === "OggS")
+    return "audio/ogg";
+  /* MP3: ID3v2 tag (synchsafe size bytes) or an MPEG audio
+     frame header (sync + non-reserved version/layer, sane
+     bitrate/sample-rate indexes) */
+  if (buf.length >= 10 &&
+      buf.toString("latin1", 0, 3) === "ID3" &&
+      buf[3] !== 0xff && buf[4] !== 0xff &&
+      !(buf[6] & 0x80) && !(buf[7] & 0x80) &&
+      !(buf[8] & 0x80) && !(buf[9] & 0x80))
+    return "audio/mpeg";
+  if (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0 &&
+      ((buf[1] >> 3) & 0x03) !== 0x01 &&
+      ((buf[1] >> 1) & 0x03) !== 0x00 &&
+      ((buf[2] >> 4) & 0x0f) !== 0x0f &&
+      ((buf[2] >> 2) & 0x03) !== 0x03)
+    return "audio/mpeg";
+  return null;
+}
+function normAudioType(v) {
+  v = String(v || "").toLowerCase().split(";")[0].trim();
+  if (v === "audio/mp3" || v === "audio/x-mpeg" ||
+      v === "audio/mpeg3") v = "audio/mpeg";
+  if (v === "application/ogg" || v === "audio/vorbis")
+    v = "audio/ogg";
+  if (v === "audio/x-wav" || v === "audio/wave" ||
+      v === "audio/vnd.wave" || v === "audio/x-wave")
+    v = "audio/wav";
+  return v || null;
+}
+/* stored volume, always a clean integer 0-100 */
+function lobbyMusicVolume(v) {
+  return (typeof v === "number" && Number.isFinite(v))
+    ? Math.min(100, Math.max(0, Math.round(v)))
+    : LOBBY_MUSIC_DEFAULT_VOLUME;
+}
+/* client-supplied volume: {present:false} when omitted,
+   {present:true,value} when valid, {error:true} otherwise */
+function parseLobbyVolume(v) {
+  if (v === undefined || v === null || v === "")
+    return { present: false };
+  const n = typeof v === "number" ? v
+    : (typeof v === "string" && v.trim() !== ""
+      ? Number(v) : NaN);
+  if (!Number.isFinite(n) || n < 0 || n > 100)
+    return { error: true };
+  return { present: true, value: Math.round(n) };
+}
+/* Original upload file name (admin app shows it back). Stored
+   as a plain basename, capped; null when none/removed. */
+function cleanFileName(v) {
+  const base = String(v || "").split(/[\\/]/).pop()
+    .replace(/[\u0000-\u001f"<>]/g, "").trim().slice(0, 120);
+  return base || null;
+}
+function lobbyMusicMeta() {
+  const m = store.lobbyMusic;
+  if (!m || typeof m !== "object" || Array.isArray(m)) return null;
+  return m;
+}
+/* strictly increasing even for two changes in the same ms */
+function lobbyMusicNextTs() {
+  const prev = lobbyMusicMeta();
+  const prevTs = prev && Number.isFinite(prev.updated_at)
+    ? prev.updated_at : 0;
+  return Math.max(now(), prevTs + 1);
+}
+function lobbyMusicState() {
+  const meta = lobbyMusicMeta();
+  if (meta && LOBBY_MUSIC_EXT[meta.type]) {
+    const ext = LOBBY_MUSIC_EXT[meta.type];
+    try {
+      const st = fs.statSync(lobbyMusicFile(ext));
+      if (st.isFile() && st.size > 0)
+        return { has_music: true,
+          updated_at: Number.isFinite(meta.updated_at)
+            ? meta.updated_at : Math.round(st.mtimeMs),
+          size: st.size, type: meta.type, ext,
+          file_name: cleanFileName(meta.file_name) ||
+            ("lobby-music." + ext),
+          etag: meta.etag || null,
+          volume: lobbyMusicVolume(meta.volume) };
+    } catch (e) { /* file gone: no music, keep ts + volume */ }
+    return { has_music: false,
+      updated_at: Number.isFinite(meta.updated_at)
+        ? meta.updated_at : null,
+      size: 0, type: null, ext: null, etag: null,
+      file_name: null,
+      volume: lobbyMusicVolume(meta.volume) };
+  }
+  if (!meta) {
+    /* store wiped but music file survived on the volume:
+       rebuild metadata from the file so it keeps serving */
+    for (const type of Object.keys(LOBBY_MUSIC_EXT)) {
+      const ext = LOBBY_MUSIC_EXT[type];
+      try {
+        const buf = fs.readFileSync(lobbyMusicFile(ext));
+        if (buf.length && sniffAudioType(buf) === type) {
+          const st = fs.statSync(lobbyMusicFile(ext));
+          const rebuilt = { updated_at: Math.round(st.mtimeMs),
+            size: buf.length, type, ext,
+            file_name: "lobby-music." + ext,
+            etag: crypto.createHash("sha256").update(buf)
+              .digest("hex"),
+            volume: LOBBY_MUSIC_DEFAULT_VOLUME };
+          store.lobbyMusic = rebuilt;
+          saveStore();
+          return Object.assign({ has_music: true }, rebuilt);
+        }
+      } catch (e) { /* no such file */ }
+    }
+    return { has_music: false, updated_at: null, size: 0,
+      type: null, ext: null, etag: null, file_name: null,
+      volume: LOBBY_MUSIC_DEFAULT_VOLUME };
+  }
+  /* tombstone / volume-only metadata */
+  return { has_music: false,
+    updated_at: Number.isFinite(meta.updated_at)
+      ? meta.updated_at : null,
+    size: 0, type: null, ext: null, etag: null,
+    file_name: null,
+    volume: lobbyMusicVolume(meta.volume) };
+}
+function lobbyMusicInfo() {
+  const s = lobbyMusicState();
+  return { ok: true, version: VERSION, serverTime: now(),
+    has_music: s.has_music, updated_at: s.updated_at,
+    url: s.has_music
+      ? "/lobby-music-file?v=" + s.updated_at : null,
+    volume: s.volume, size: s.size, type: s.type,
+    file_name: s.file_name || null,
+    filename: s.file_name || null,
+    max_bytes: LOBBY_MUSIC_MAX_BYTES };
+}
+function saveLobbyMusic(buf, type, volume, fileName) {
+  const ext = LOBBY_MUSIC_EXT[type];
+  fs.mkdirSync(lobbyMusicDir(), { recursive: true });
+  const tmp = lobbyMusicFile(ext) + ".tmp-" + process.pid + "-" +
+    crypto.randomBytes(4).toString("hex");
+  fs.writeFileSync(tmp, buf);
+  fs.renameSync(tmp, lobbyMusicFile(ext));
+  for (const other of ["mp3", "ogg", "wav"]) {
+    if (other !== ext) {
+      try { fs.unlinkSync(lobbyMusicFile(other)); } catch (e) {}
+    }
+  }
+  store.lobbyMusic = { updated_at: lobbyMusicNextTs(),
+    size: buf.length, type, ext,
+    file_name: cleanFileName(fileName) || ("lobby-music." + ext),
+    etag: crypto.createHash("sha256").update(buf).digest("hex"),
+    volume: lobbyMusicVolume(volume) };
+  flushStore(); /* metadata durable before we answer */
+  audit("lobby_music_upload",
+    type + " " + buf.length + " bytes vol " + volume);
+  return lobbyMusicInfo();
+}
+function setLobbyMusicVolume(volume) {
+  const s = lobbyMusicState();
+  store.lobbyMusic = { updated_at: lobbyMusicNextTs(),
+    size: s.size, type: s.type, ext: s.ext, etag: s.etag,
+    file_name: s.file_name || null,
+    volume: lobbyMusicVolume(volume) };
+  flushStore();
+  audit("lobby_music_volume", "vol " + volume);
+  return lobbyMusicInfo();
+}
+function deleteLobbyMusic() {
+  for (const ext of ["mp3", "ogg", "wav"]) {
+    try { fs.unlinkSync(lobbyMusicFile(ext)); } catch (e) {}
+  }
+  /* tombstone with a bumped updated_at + default volume, so
+     games holding the old track drop back to default music */
+  store.lobbyMusic = { updated_at: lobbyMusicNextTs(), size: 0,
+    type: null, ext: null, etag: null, file_name: null,
+    volume: LOBBY_MUSIC_DEFAULT_VOLUME };
+  flushStore();
+  audit("lobby_music_delete", "");
+  return lobbyMusicInfo();
+}
+/* minimal binary-safe multipart parser (billboard pattern):
+   returns {part, volumeRaw}; part is the music file part
+   {data, declaredType} or null, volumeRaw the "volume" text
+   field or undefined. Field name "music" preferred, then
+   "audio"/"file", then any part with a filename or an
+   audio content type. */
+function parseMultipartMusic(buf, contentType) {
+  const m = /boundary=(?:"([^"]+)"|([^;]+))/i
+    .exec(String(contentType || ""));
+  if (!m) return null;
+  const delim = Buffer.from("--" + (m[1] || m[2]).trim());
+  const parts = [];
+  let pos = buf.indexOf(delim);
+  while (pos !== -1) {
+    const start = pos + delim.length;
+    if (buf[start] === 0x2d && buf[start + 1] === 0x2d) break;
+    const next = buf.indexOf(delim, start);
+    if (next === -1) break;
+    let part = buf.slice(start, next);
+    if (part[0] === 0x0d && part[1] === 0x0a) part = part.slice(2);
+    if (part.length >= 2 &&
+        part[part.length - 2] === 0x0d &&
+        part[part.length - 1] === 0x0a)
+      part = part.slice(0, part.length - 2);
+    const headEnd = part.indexOf("\r\n\r\n");
+    if (headEnd !== -1) {
+      const head = part.slice(0, headEnd).toString("utf8");
+      const data = part.slice(headEnd + 4);
+      const nameM = /name="([^"]*)"/i.exec(head);
+      const fileM = /filename="([^"]*)"/i.exec(head);
+      const typeM = /content-type:\s*([^\r\n]+)/i.exec(head);
+      parts.push({ name: nameM ? nameM[1] : "",
+        filename: fileM ? fileM[1] : null,
+        declaredType: normAudioType(typeM ? typeM[1] : null),
+        data });
+    }
+    pos = next;
+  }
+  const volPart = parts.find((p) => p.name === "volume");
+  const rank = (p) => p.name === "music" ? 0
+    : (p.name === "audio" || p.name === "file" ||
+       p.name === "lobby-music" || p.name === "lobbymusic") ? 1
+    : (p.filename || (p.declaredType &&
+       p.declaredType.indexOf("audio/") === 0)) ? 2 : 3;
+  const candidates = parts.filter((p) => p.data.length && rank(p) < 3)
+    .sort((a, b) => rank(a) - rank(b));
+  const namePart = parts.find((x) =>
+    x.name === "file_name" || x.name === "filename" ||
+    x.name === "name");
+  return { part: candidates.length ? candidates[0] : null,
+    fileName: (candidates.length && candidates[0].filename) ||
+      (namePart ? namePart.data.toString("utf8").trim() : null),
+    volumeRaw: volPart
+      ? volPart.data.toString("utf8").trim() : undefined };
+}
+function handleLobbyMusicUpload(req, res, query) {
+  const ct = String(req.headers["content-type"] || "").toLowerCase();
+  readRawBody(req, LOBBY_MUSIC_BODY_CAP, (tooBig, body) => {
+    if (tooBig || !body) {
+      sendJsonStatus(res, 413, { ok: false,
+        error: "music too large (max 10 MB)",
+        max_bytes: LOBBY_MUSIC_MAX_BYTES });
+      return;
+    }
+    let data = null, declared = null, volumeRaw = undefined;
+    let fileName = null;
+    let missingMsg = "audio_base64 required";
+    if (ct.indexOf("multipart/form-data") === 0) {
+      const parsed = parseMultipartMusic(body, ct);
+      if (!parsed) {
+        sendJsonStatus(res, 422, { ok: false, error:
+          "multipart music file required (field name: music)" });
+        return;
+      }
+      volumeRaw = parsed.volumeRaw;
+      fileName = parsed.fileName || null;
+      missingMsg = "multipart music file required " +
+        "(field name: music)";
+      if (parsed.part) {
+        data = parsed.part.data;
+        declared = parsed.part.declaredType ===
+          "application/octet-stream"
+          ? null : parsed.part.declaredType;
+      }
+    } else if (ct.indexOf("application/json") === 0 ||
+        body[0] === 0x7b /* { */) {
+      let d = null;
+      try { d = JSON.parse(body.toString("utf8")); } catch (e) {}
+      if (!d || typeof d !== "object" || Array.isArray(d)) {
+        sendJsonStatus(res, 422, { ok: false, error:
+          "JSON {audio_base64, content_type, volume} required" });
+        return;
+      }
+      volumeRaw = d.volume;
+      fileName = d.file_name || d.filename || d.name ||
+        d.original_name || null;
+      declared = normAudioType(d.content_type || d.contentType ||
+        d.type);
+      const b64raw = d.audio_base64 || d.audio || d.data ||
+        d.base64;
+      if (b64raw !== undefined && b64raw !== null &&
+          b64raw !== "") {
+        if (typeof b64raw !== "string" || !b64raw.trim()) {
+          sendJsonStatus(res, 422, { ok: false,
+            error: "audio_base64 required" });
+          return;
+        }
+        let b64 = b64raw.trim();
+        const uri = /^data:([^;,]+);base64,/i.exec(b64);
+        if (uri) {
+          if (!declared) declared = normAudioType(uri[1]);
+          b64 = b64.slice(uri[0].length);
+        }
+        b64 = b64.replace(/\s+/g, "");
+        if (b64.length % 4 !== 0 ||
+            !/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) {
+          sendJsonStatus(res, 422, { ok: false,
+            error: "audio_base64 is not valid base64" });
+          return;
+        }
+        data = Buffer.from(b64, "base64");
+      }
+    } else if (ct.indexOf("audio/") === 0 ||
+        ct.indexOf("application/octet-stream") === 0 ||
+        ct.indexOf("application/ogg") === 0) {
+      data = body;
+      declared = ct.indexOf("application/octet-stream") === 0
+        ? null : normAudioType(ct);
+    } else {
+      sendJsonStatus(res, 422, { ok: false, error:
+        "send JSON {audio_base64, content_type, volume} or " +
+        "multipart/form-data music file" });
+      return;
+    }
+    if (volumeRaw === undefined && query &&
+        query.get("volume") !== null)
+      volumeRaw = query.get("volume");
+    if (!fileName && query)
+      fileName = query.get("file_name") ||
+        query.get("filename") || null;
+    const vol = parseLobbyVolume(volumeRaw);
+    if (vol.error) {
+      sendJsonStatus(res, 422, { ok: false,
+        error: "volume must be a number 0-100" });
+      return;
+    }
+    if (!data || !data.length) {
+      /* volume-only update: no track sent, just the slider */
+      if (vol.present && !data) {
+        try {
+          sendJson(res, setLobbyMusicVolume(vol.value));
+        } catch (e) {
+          noteFailure("error",
+            "lobby music volume failed: " + e.message);
+          sendJsonStatus(res, 500, { ok: false,
+            error: "could not save volume on server" });
+        }
+        return;
+      }
+      sendJsonStatus(res, 422, { ok: false,
+        error: data ? "empty music" : missingMsg });
+      return;
+    }
+    if (data.length > LOBBY_MUSIC_MAX_BYTES) {
+      sendJsonStatus(res, 413, { ok: false,
+        error: "music too large (max 10 MB)",
+        max_bytes: LOBBY_MUSIC_MAX_BYTES, size: data.length });
+      return;
+    }
+    const sniffed = sniffAudioType(data);
+    if (!sniffed) {
+      sendJsonStatus(res, 422, { ok: false,
+        error: "only MP3, OGG or WAV music allowed" });
+      return;
+    }
+    if (declared && !LOBBY_MUSIC_EXT[declared]) {
+      sendJsonStatus(res, 422, { ok: false,
+        error: "only MP3, OGG or WAV music allowed" });
+      return;
+    }
+    if (declared && declared !== sniffed) {
+      sendJsonStatus(res, 422, { ok: false, error:
+        "content_type " + declared +
+        " does not match music bytes (" + sniffed + ")" });
+      return;
+    }
+    try {
+      sendJson(res, saveLobbyMusic(data, sniffed,
+        vol.present ? vol.value : lobbyMusicState().volume,
+        fileName));
+    } catch (e) {
+      noteFailure("error", "lobby music save failed: " + e.message);
+      sendJsonStatus(res, 500, { ok: false,
+        error: "could not save music on server" });
+    }
+  });
+}
+function serveLobbyMusicFile(req, res, query) {
+  const s = lobbyMusicState();
+  if (!s.has_music) {
+    res.setHeader("Cache-Control", "no-cache");
+    sendJsonStatus(res, 404, { ok: false, has_music: false,
+      updated_at: s.updated_at, error: "no lobby music" });
+    return;
+  }
+  let buf = null;
+  try { buf = fs.readFileSync(lobbyMusicFile(s.ext)); }
+  catch (e) { buf = null; }
+  if (!buf || !buf.length) {
+    res.setHeader("Cache-Control", "no-cache");
+    sendJsonStatus(res, 404, { ok: false, has_music: false,
+      updated_at: s.updated_at, error: "no lobby music" });
+    return;
+  }
+  const etag = "\"" + crypto.createHash("sha256").update(buf)
+    .digest("hex") + "\"";
+  const v = query.get("v");
+  const cacheControl = (v !== null &&
+      String(s.updated_at) === String(v))
+    ? "public, max-age=31536000, immutable"
+    : "public, max-age=60, must-revalidate";
+  const headers = { "Content-Type": s.type, ETag: etag,
+    "Cache-Control": cacheControl,
+    "X-Content-Type-Options": "nosniff",
+    "Content-Disposition": "inline; filename=\"lobby-music." +
+      s.ext + "\"" };
+  if (s.updated_at)
+    headers["Last-Modified"] =
+      new Date(s.updated_at).toUTCString();
+  const inm = String(req.headers["if-none-match"] || "");
+  if (inm && (inm === "*" || inm.split(",")
+      .map((x) => x.trim().replace(/^W\//, "")).includes(etag))) {
+    res.writeHead(304, headers);
+    res.end();
+    return;
+  }
+  const ims = Date.parse(String(
+    req.headers["if-modified-since"] || ""));
+  if (!inm && s.updated_at && Number.isFinite(ims) &&
+      Math.floor(s.updated_at / 1000) <= Math.floor(ims / 1000)) {
+    res.writeHead(304, headers);
+    res.end();
+    return;
+  }
+  headers["Content-Length"] = buf.length;
+  res.writeHead(200, headers);
+  res.end(req.method === "HEAD" ? undefined : buf);
+}
+/* redeem attempt rate limit per IP (in-memory) */
+const redeemHits = new Map();
+function redeemRateOk(req) {
+  const ip = String((req.socket && req.socket.remoteAddress) || "?");
+  const t = now();
+  const arr = (redeemHits.get(ip) || []).filter((x) => t - x < 60000);
+  if (arr.length >= 12) { redeemHits.set(ip, arr); return false; }
+  arr.push(t); redeemHits.set(ip, arr);
+  if (redeemHits.size > 5000) redeemHits.clear();
+  return true;
+}
+/* ---------- game control (v2.6.0): full admin control ----------
+   Owner order 26 Dec 2026: PUBG/Free Fire style admin control —
+   maintenance, feature switches, notice, force update, reward
+   multipliers, events, ban/mute/kick, give/take coins, grant
+   items, player mail rewards, audit log. Everything lives on
+   the server; the game reads GET /game-status + GET /events. */
+function defaultControl() {
+  return {
+    maintenance: { on: false, message: "", until: null },
+    features: { matchmaking: true, worldChat: true,
+      redeem: true, store: true },
+    notice: { title: "", body: "", active: false },
+    version: { minVersion: "", forceUpdate: false, message: "" },
+    rewards: { coinMultiplier: 1, xpMultiplier: 1 }
+  };
+}
+function gameControl() {
+  const d = defaultControl();
+  const c = (store.gameControl && typeof store.gameControl === "object")
+    ? store.gameControl : {};
+  for (const k of Object.keys(d)) {
+    if (!c[k] || typeof c[k] !== "object" || Array.isArray(c[k]))
+      c[k] = d[k];
+    else for (const kk of Object.keys(d[k]))
+      if (c[k][kk] === undefined) c[k][kk] = d[k][kk];
+  }
+  store.gameControl = c;
+  return c;
+}
+function maintenanceOn() {
+  if (serverMode().mode === "off") return true;
+  const m = gameControl().maintenance;
+  if (!m.on) return false;
+  if (m.until && m.until <= now()) {
+    m.on = false; m.until = null; saveStore(); return false;
+  }
+  return true;
+}
+function featureOn(name) {
+  const f = gameControl().features;
+  return f[name] !== false;
+}
+function banInfo(uid) {
+  if (!uid || !store.bans) return null;
+  const b = store.bans[uid];
+  if (!b) return null;
+  if (b.until && b.until <= now()) {
+    delete store.bans[uid]; saveStore(); return null;
+  }
+  return b;
+}
+function muteInfo(uid) {
+  if (!uid || !store.mutes) return null;
+  const m = store.mutes[uid];
+  if (!m) return null;
+  if (m.until && m.until <= now()) {
+    delete store.mutes[uid]; saveStore(); return null;
+  }
+  return m;
+}
+function banMessage(b) {
+  const when = b && b.until
+    ? " until " + new Date(b.until).toISOString().slice(0, 16).replace("T", " ") + " UTC"
+    : " permanently";
+  return "Account banned" + when +
+    (b && b.reason ? ". Reason: " + b.reason : "");
+}
+function audit(action, detail) {
+  if (!Array.isArray(store.audit)) store.audit = [];
+  store.audit.push({ ts: now(), action: String(action).slice(0, 48),
+    detail: String(detail || "").slice(0, 240) });
+  if (store.audit.length > 500) store.audit = store.audit.slice(-500);
+  adminLog("info", "admin " + action + " " + String(detail || ""));
+}
+function accountByUid(uid) {
+  const user = uid ? store.uidAccount[uid] : null;
+  return user ? (store.accounts[user] || null) : null;
+}
+function durationMs(d) {
+  /* {days,hours,minutes} or {durationDays,...}; 0 = none/permanent */
+  const days = Math.floor(Number(d.days ?? d.durationDays ?? 0));
+  const hours = Math.floor(Number(d.hours ?? d.durationHours ?? 0));
+  const mins = Math.floor(Number(d.minutes ?? d.durationMinutes ?? 0));
+  if (![days, hours, mins].every(Number.isFinite)) return -1;
+  if (days < 0 || hours < 0 || mins < 0) return -1;
+  if (days > 3650 || hours > 87600 || mins > 5256000) return -1;
+  return ((days * 24 + hours) * 60 + mins) * 60000;
+}
+function queueReward(uid, reward) {
+  if (!store.playerMailbox || typeof store.playerMailbox !== "object")
+    store.playerMailbox = {};
+  if (!Array.isArray(store.playerMailbox[uid]))
+    store.playerMailbox[uid] = [];
+  const entry = Object.assign({
+    id: crypto.randomBytes(10).toString("hex"), createdAt: now(),
+    claimed: false }, reward);
+  store.playerMailbox[uid].push(entry);
+  if (store.playerMailbox[uid].length > 100)
+    store.playerMailbox[uid] = store.playerMailbox[uid].slice(-100);
+  return entry;
+}
+function mailboxOf(uid) {
+  if (!store.playerMailbox || typeof store.playerMailbox !== "object")
+    store.playerMailbox = {};
+  if (!Array.isArray(store.playerMailbox[uid]))
+    store.playerMailbox[uid] = [];
+  return store.playerMailbox[uid];
+}
+/* Game mail list: apni mailbox mail (scheduled/admin/gift/welcome)
+   rewards tab me + admin broadcast notice/event/rewards me.
+   Nayi pehle. Reward dict game ke claim popup format me. */
+function mailView(uid) {
+  const mine = mailboxOf(uid).slice().reverse().map((r) => {
+    const reward = {};
+    if (r.currency === "coins" && r.amount > 0) reward.coins = r.amount;
+    if (r.currency === "sCoins" && r.amount > 0) reward.scoins = r.amount;
+    if (r.itemId || r.itemName) {
+      const meta = resolveItem(r.itemId, r.itemName);
+      reward.item_id = meta.id;
+      reward.item_name = meta.name;
+      reward.item_section = r.itemSection || meta.section;
+      reward.item = { id: meta.id, name: meta.name,
+        section: reward.item_section };
+    }
+    return { id: r.id, category: "rewards",
+      title: r.title || String(r.message || "Reward").split("\n")[0],
+      body: r.body || String(r.message || "").split("\n").slice(1)
+        .join("\n"),
+      createdAt: r.createdAt, read: !!r.read,
+      claimed: !!r.claimed,
+      reward: Object.keys(reward).length ? reward : null };
+  });
+  const broadcast = publicMessages(null, 50).map((m) => ({
+    id: "admin_" + m.id, category: m.category, title: m.title,
+    body: m.body, createdAt: m.createdAt, read: true,
+    claimed: true, reward: null }));
+  return mine.concat(broadcast).slice(0, 100);
+}
+function dmKey(a, b) { return [a, b].sort().join("|"); }
+function pendingRewards(uid) {
+  const list = (store.playerMailbox || {})[uid];
+  return Array.isArray(list) ? list.filter((r) => r && !r.claimed) : [];
+}
+/* Disconnect the online WS for a player (kick/suspend/logout/
+   delete/ban). Returns true when someone was online. */
+function disconnectPlayer(uid, packet) {
+  const conn = clients.get(uid);
+  if (!conn) return false;
+  try {
+    if (packet) send(conn, packet);
+    conn.close();
+  } catch (e) { /* already gone */ }
+  return true;
+}
+/* Admin reset progress: really reset the server-side progress
+   stores for this player (stats/balances/owned/pass/claims +
+   equipped/history/cloud save). Account, nickname, friends and
+   mailbox stay. Balance init=true so a legacy local balance
+   cannot resurrect via balance_init. */
+function resetPlayerProgress(uid) {
+  v27Store();
+  delete store.stats[uid];
+  statsOf(uid);
+  store.balances[uid] = { coins: 0, granite: 0, init: true };
+  store.owned[uid] = {};
+  store.passState[uid] = { level: 1, sp: 0, premium: false,
+    season_id: passConfig().season_id };
+  for (const key of Object.keys(store.claims))
+    if (key === uid || key.startsWith(uid + "|"))
+      delete store.claims[key];
+  if (store.equipped) store.equipped[uid] = {};
+  if (store.matchHistory) store.matchHistory[uid] = [];
+  if (store.lastMatch) store.lastMatch[uid] = [];
+  const acc = accountByUid(uid);
+  if (acc) {
+    acc.save = null;
+    acc.saveRev = (acc.saveRev || 0) + 1;
+    acc.saveAt = now();
+  }
+  saveStore();
+  const conn = clients.get(uid);
+  if (conn) sendProgress(conn);
+}
+/* Admin delete account: remove every per-player store, not
+   just the account/player rows — balances, stats, owned, pass,
+   mailbox, friends (both directions), claims, equipped,
+   history, avatar, FCM, DMs, likes, requests, aliases.
+   Gaming UID index entry stays so the UID is never reused;
+   nickname stays reserved (reserveDeletedNames). */
+function deletePlayerData(uid) {
+  v27Store();
+  const acc = accountByUid(uid);
+  const user = store.uidAccount[uid];
+  const friendIds = [...(store.friends[uid] || [])];
+  reserveDeletedNames(uid,
+    [acc && acc.name, (store.players[uid] || {}).name]);
+  if (user) delete store.accounts[user];
+  delete store.uidAccount[uid];
+  delete store.players[uid];
+  for (const k of ["balances", "stats", "owned", "passState",
+      "equipped", "matchHistory", "lastMatch", "avatars",
+      "fcmTokens", "progress"])
+    if (store[k]) delete store[k][uid];
+  if (store.playerMailbox) delete store.playerMailbox[uid];
+  if (store.profileLikes) delete store.profileLikes[uid];
+  for (const key of Object.keys(store.claims))
+    if (key === uid || key.startsWith(uid + "|"))
+      delete store.claims[key];
+  if (store.likesGiven)
+    for (const key of Object.keys(store.likesGiven))
+      if (key.startsWith(uid + "|") || key.endsWith("|" + uid))
+        delete store.likesGiven[key];
+  if (store.directMessages)
+    for (const key of Object.keys(store.directMessages))
+      if (key.split("|").includes(uid))
+        delete store.directMessages[key];
+  delete store.friends[uid];
+  for (const k of Object.keys(store.friends))
+    store.friends[k] = (store.friends[k] || [])
+      .filter((x) => x !== uid);
+  delete store.requests[uid];
+  for (const k of Object.keys(store.requests))
+    store.requests[k] = (store.requests[k] || [])
+      .filter((x) => x !== uid);
+  for (const k of Object.keys(store.aliases || {}))
+    if (store.aliases[k] === uid) delete store.aliases[k];
+  if (Array.isArray(store.pushQueue))
+    store.pushQueue = store.pushQueue.filter((x) => x.uid !== uid);
+  if (Array.isArray(store.redeemCodes))
+    for (const e of store.redeemCodes)
+      if (e && Array.isArray(e.redeemedBy))
+        e.redeemedBy = e.redeemedBy.filter((x) => x !== uid);
+  if (store.bans) delete store.bans[uid];
+  if (store.mutes) delete store.mutes[uid];
+  if (store.suspensions) delete store.suspensions[uid];
+  const disconnected = disconnectPlayer(uid,
+    { t: "error", code: "account_deleted",
+      msg: "Account deleted by admin." });
+  saveStore();
+  friendIds.forEach((fid) => pushFriends(fid));
+  return disconnected;
+}
+function eventView(e) {
+  const t = now();
+  return { id: e.id, title: e.title, body: e.body || "",
+    reward: e.reward || "", startsAt: e.startsAt || null,
+    endsAt: e.endsAt || null, active: e.active !== false,
+    live: e.active !== false &&
+      (!e.startsAt || e.startsAt <= t) && (!e.endsAt || e.endsAt > t),
+    createdAt: e.createdAt };
+}
+function gameStatusView() {
+  const c = gameControl();
+  return { ok: true, version: VERSION, serverTime: now(),
+    maintenance: { on: maintenanceOn(),
+      message: serverMode().mode === "off"
+        ? "Server is off. Please try again later."
+        : c.maintenance.message || "",
+      until: c.maintenance.until || null },
+    features: c.features,
+    notice: c.notice.active ? c.notice : null,
+    versionControl: c.version,
+    rewards: c.rewards,
+    events: (Array.isArray(store.events) ? store.events : [])
+      .map(eventView).filter((e) => e.live) };
+}
+
+/* ---------- world chat (v2.4.0) ----------
+   Lobby-wide public chat. Players send over WebSocket
+   {t:"world_chat",text}; everyone online gets it live.
+   History: last 200 kept in the persistent store.
+   Admin (GRENYTE Admin app): GET/POST/DELETE /admin/world-chat
+   with ADMIN_TOKEN; admin messages broadcast live with admin:true.
+   Game fallback: public GET /world-chat. */
+function worldChatView(limit) {
+  const list = Array.isArray(store.worldChat) ? store.worldChat : [];
+  return list.slice(-limit).map((m) => ({
+    id: m.id, uid: m.uid || null, name: m.name, text: m.text,
+    ts: m.ts, admin: !!m.admin
+  }));
+}
+function pushWorldChat(uid, name, text, isAdmin) {
+  const msg = { id: crypto.randomBytes(10).toString("hex"),
+    uid: uid || null, name: String(name || "PLAYER").slice(0, 32),
+    text: String(text || "").slice(0, 300).trim(), ts: now(),
+    admin: !!isAdmin };
+  if (!msg.text) return null;
+  if (!Array.isArray(store.worldChat)) store.worldChat = [];
+  store.worldChat.push(msg);
+  if (store.worldChat.length > 200)
+    store.worldChat = store.worldChat.slice(-200);
+  saveStore();
+  const packet = Object.assign({ t: "world_chat" }, msg);
+  clients.forEach((c) => send(c, packet));
+  return msg;
+}
+
+function communityChatView(limit) {
+  const list = Array.isArray(store.communityChat)
+    ? store.communityChat : [];
+  return list.slice(-limit).map((mm) => ({
+    id: mm.id, uid: mm.uid || null, name: mm.name, text: mm.text,
+    ts: mm.ts, channel: "community"
+  }));
+}
+function pushCommunityChat(uid, name, text) {
+  const msg = { id: crypto.randomBytes(10).toString("hex"),
+    uid: uid || null, name: String(name || "PLAYER").slice(0, 32),
+    text: String(text || "").slice(0, 300).trim(), ts: now() };
+  if (!msg.text) return null;
+  if (!Array.isArray(store.communityChat)) store.communityChat = [];
+  store.communityChat.push(msg);
+  if (store.communityChat.length > 200)
+    store.communityChat = store.communityChat.slice(-200);
+  saveStore();
+  const packet = Object.assign({ t: "community_chat",
+    channel: "community" }, msg);
+  clients.forEach((c) => send(c, packet));
+  return msg;
 }
 
 /* Google login polling handoff: Chrome completes sign-in, game polls.
@@ -1810,24 +6437,1217 @@ function prunePendingAuth(){const t=now();for(const [k,v] of pendingAuth)if(!v||
 
 const server = http.createServer((req, res) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Admin-Token");
+  res.setHeader("Access-Control-Max-Age", "86400");
   if (req.method === "OPTIONS") { res.writeHead(204); res.end(); return; }
   let pathname = req.url, query = new URLSearchParams();
   try {
     const u = new URL(req.url, "http://localhost");
     pathname = u.pathname; query = u.searchParams;
   } catch (e) { /* keep raw req.url */ }
-  if (pathname === "/admin/stats") { sendJson(res, adminStats()); return; }
+  if (pathname === "/messages" && req.method === "GET") {
+    /* public: game client inbox (Official Rewards/Event/Notice) */
+    const catRaw = query.get("category");
+    const cat = catRaw ? cleanMessageCategory(catRaw) : null;
+    if (catRaw && !cat) {
+      sendJsonStatus(res, 400, { ok: false, error: "bad category" });
+      return;
+    }
+    let limit = parseInt(query.get("limit") || "50", 10);
+    if (!Number.isFinite(limit)) limit = 50;
+    limit = Math.max(1, Math.min(200, limit));
+    const messages = publicMessages(cat, limit);
+    sendJson(res, { ok: true, version: VERSION, serverTime: now(),
+      count: messages.length, messages });
+    return;
+  }
+  if (pathname === "/world-chat" && req.method === "GET") {
+    let limit = parseInt(query.get("limit") || "50", 10);
+    if (!Number.isFinite(limit)) limit = 50;
+    limit = Math.max(1, Math.min(200, limit));
+    const messages = worldChatView(limit);
+    sendJson(res, { ok: true, version: VERSION, serverTime: now(),
+      online: clients.size, count: messages.length, messages });
+    return;
+  }
+  if (pathname === "/admin/world-chat") {
+    if (!process.env.ADMIN_TOKEN) {
+      sendJsonStatus(res, 503, { ok: false,
+        error: "ADMIN_TOKEN not configured on server" });
+      return;
+    }
+    if (!adminTokenOk(req)) {
+      sendJsonStatus(res, 401, { ok: false, error: "bad admin token" });
+      return;
+    }
+    if (req.method === "GET") {
+      const messages = worldChatView(200);
+      sendJson(res, { ok: true, version: VERSION, serverTime: now(),
+        online: clients.size, count: messages.length, messages });
+      return;
+    }
+    if (req.method === "DELETE") {
+      const id = String(query.get("id") || "");
+      const before = store.worldChat.length;
+      store.worldChat = store.worldChat.filter((m) => m.id !== id);
+      if (store.worldChat.length === before) {
+        sendJsonStatus(res, 404, { ok: false, error: "message not found" });
+        return;
+      }
+      saveStore();
+      adminLog("info", "world chat message deleted " + id.slice(0, 12));
+      sendJson(res, { ok: true, deleted: id });
+      return;
+    }
+    if (req.method === "POST") {
+      let body = "", tooBig = false;
+      req.on("data", (c) => { body += c;
+        if (body.length > 8192) { tooBig = true; req.destroy(); } });
+      req.on("end", () => {
+        if (tooBig) return;
+        let d = null;
+        try { d = JSON.parse(body || "{}"); } catch (e) {}
+        const text = d ? String(d.text || "").trim().slice(0, 300) : "";
+        if (!text) {
+          sendJsonStatus(res, 400, { ok: false, error: "text required" });
+          return;
+        }
+        let name = d && d.name ? String(d.name).slice(0, 32)
+                                 : "GRENYTE Admin";
+        if (/^grenite admin$/i.test(name.trim()))
+          name = "GRENYTE Admin";
+        const msg = pushWorldChat(null, name, text, true);
+        adminLog("info", "admin world chat sent " + msg.id.slice(0, 12));
+        sendJson(res, { ok: true, online: clients.size, message: msg });
+      });
+      req.on("error", () => {});
+      return;
+    }
+    sendJsonStatus(res, 405, { ok: false, error: "method not allowed" });
+    return;
+  }
+  if (pathname === "/admin/messages") {
+    if (!process.env.ADMIN_TOKEN) {
+      sendJsonStatus(res, 503, { ok: false,
+        error: "ADMIN_TOKEN not configured on server" });
+      return;
+    }
+    if (!adminTokenOk(req)) {
+      sendJsonStatus(res, 401, { ok: false, error: "bad admin token" });
+      return;
+    }
+    if (req.method === "GET") {
+      const messages = publicMessages(null, 200);
+      sendJson(res, { ok: true, version: VERSION, serverTime: now(),
+        count: messages.length, messages });
+      return;
+    }
+    if (req.method === "DELETE") {
+      const id = String(query.get("id") || "");
+      const before = store.adminMessages.length;
+      store.adminMessages = store.adminMessages.filter((m) => m.id !== id);
+      if (store.adminMessages.length === before) {
+        sendJsonStatus(res, 404, { ok: false, error: "message not found" });
+        return;
+      }
+      saveStore();
+      adminLog("info", "admin message deleted " + id.slice(0, 12));
+      sendJson(res, { ok: true, deleted: id });
+      return;
+    }
+    if (req.method === "POST") {
+      let body = "", tooBig = false;
+      req.on("data", (c) => { body += c;
+        if (body.length > 16384) { tooBig = true; req.destroy(); } });
+      req.on("end", () => {
+        if (tooBig) return;
+        let d = null;
+        try { d = JSON.parse(body || "{}"); } catch (e) {}
+        const category = d ? cleanMessageCategory(d.category) : null;
+        const title = d ? String(d.title || "").trim().slice(0, 120) : "";
+        const text = d ? String(d.body || "").trim().slice(0, 2000) : "";
+        if (!category || !title || !text) {
+          sendJsonStatus(res, 400, { ok: false,
+            error: "category (rewards|event|notice), title and body required" });
+          return;
+        }
+        const msg = { id: crypto.randomBytes(12).toString("hex"),
+          category, title, body: text, createdAt: now() };
+        if (!Array.isArray(store.adminMessages)) store.adminMessages = [];
+        store.adminMessages.push(msg);
+        if (store.adminMessages.length > 200)
+          store.adminMessages = store.adminMessages.slice(-200);
+        saveStore();
+        adminLog("info", "admin message sent " + category + " " +
+          msg.id.slice(0, 12));
+        sendJson(res, { ok: true, message: msg });
+      });
+      req.on("error", () => {});
+      return;
+    }
+    sendJsonStatus(res, 405, { ok: false, error: "method not allowed" });
+    return;
+  }
+  if (pathname === "/items" && req.method === "GET") {
+    /* public: game syncs the owner-added catalog on open */
+    const items = (Array.isArray(store.catalogItems)
+      ? store.catalogItems : [])
+      .filter((it) => it && it.active !== false).map(itemView);
+    sendJson(res, { ok: true, version: VERSION, serverTime: now(),
+      count: items.length, items });
+    return;
+  }
+  if (pathname === "/redeem" && req.method === "POST") {
+    /* public game endpoint: server decides code + amount.
+       Body {code, uid, session?}. The amount is credited to the
+       real store.balances[uid] (no cloud save needed); an
+       unknown/missing uid is an honest error and the code is
+       NOT consumed. */
+    if (!redeemRateOk(req)) {
+      sendJsonStatus(res, 429, { ok: false,
+        error: "too many tries — wait a minute" });
+      return;
+    }
+    readJsonBody(req, res, 4096, (d) => {
+      const norm = normCode(d.code);
+      if (!/^[A-Z0-9_]{4,40}$/.test(norm)) {
+        sendJsonStatus(res, 400, { ok: false, error: "invalid code" });
+        return;
+      }
+      const hash = sha256(norm);
+      const entry = (Array.isArray(store.redeemCodes)
+        ? store.redeemCodes : [])
+        .find((e) => e && e.codeHash === hash);
+      if (!entry) {
+        sendJsonStatus(res, 404, { ok: false, error: "invalid code" });
+        return;
+      }
+      if (!featureOn("redeem") || !gcFeature("redeem")) {
+        sendJsonStatus(res, 503, { ok: false,
+          error: "redeem is off right now" });
+        return;
+      }
+      if (entry.active === false) {
+        sendJsonStatus(res, 400, { ok: false, error: "code inactive" });
+        return;
+      }
+      if (entry.expiresAt && entry.expiresAt <= now()) {
+        sendJsonStatus(res, 410, { ok: false, error: "code expired" });
+        return;
+      }
+      const uid = resolvePlayerUidInput(d.uid || "");
+      if (!uid || !playerExists(uid)) {
+        sendJsonStatus(res, 404, { ok: false,
+          error: "player not found",
+          message: "player not found" });
+        return;
+      }
+      if (banInfo(uid)) {
+        sendJsonStatus(res, 403, { ok: false,
+          error: "account banned", message: "account banned" });
+        return;
+      }
+      const acc = d.session
+        ? accountForSession(uid, String(d.session)) : null;
+      if (d.session && !acc) {
+        sendJsonStatus(res, 401, { ok: false,
+          error: "login required", message: "login required" });
+        return;
+      }
+      if (uid && Array.isArray(entry.redeemedBy) &&
+          entry.redeemedBy.includes(uid)) {
+        sendJsonStatus(res, 409, { ok: false,
+          error: "already redeemed" });
+        return;
+      }
+      if (entry.maxUses !== null && entry.maxUses !== undefined &&
+          (entry.uses || 0) >= entry.maxUses) {
+        sendJsonStatus(res, 409, { ok: false,
+          error: "code already used" });
+        return;
+      }
+      entry.uses = (entry.uses || 0) + 1;
+      if (!Array.isArray(entry.redeemedBy)) entry.redeemedBy = [];
+      entry.redeemedBy.push(uid);
+      if (entry.redeemedBy.length > 100000)
+        entry.redeemedBy = entry.redeemedBy.slice(-100000);
+      const adj = adjustBalance(uid, entry.currency,
+        entry.amount, null);
+      recordHistoryUid(uid, "redeem",
+        entry.currency + " +" + entry.amount);
+      saveStore();
+      const conn = clients.get(uid);
+      if (conn) {
+        send(conn, { t: "admin_currency",
+          currency: entry.currency, balance: adj.balance,
+          balances: adj.balances });
+        sendProgress(conn);
+      }
+      adminLog("info", "redeem ok " + entry.currency + " +" +
+        entry.amount + " uid " + uid);
+      sendJson(res, { ok: true, currency: entry.currency,
+        amount: entry.amount, credited: true,
+        creditedToAccount: true, uid,
+        gaming_uid: gamingUidOf(uid),
+        balance: adj.balance, balances: adj.balances,
+        coins: adj.balances.coins,
+        granite: adj.balances.granite,
+        serverTime: now() });
+    });
+    return;
+  }
+  if (pathname === "/admin/redeem-codes") {
+    if (!adminGate(req, res)) return;
+    if (!Array.isArray(store.redeemCodes)) store.redeemCodes = [];
+    if (req.method === "GET") {
+      const codes = store.redeemCodes.map(redeemView).reverse();
+      sendJson(res, { ok: true, version: VERSION, serverTime: now(),
+        count: codes.length, codes });
+      return;
+    }
+    if (req.method === "DELETE") {
+      const id = String(query.get("id") || "");
+      const before = store.redeemCodes.length;
+      store.redeemCodes = store.redeemCodes.filter((e) => e.id !== id);
+      if (store.redeemCodes.length === before) {
+        sendJsonStatus(res, 404, { ok: false, error: "code not found" });
+        return;
+      }
+      saveStore();
+      adminLog("info", "redeem code deleted " + id.slice(0, 12));
+      sendJson(res, { ok: true, deleted: id });
+      return;
+    }
+    if (req.method === "POST") {
+      readJsonBody(req, res, 8192, (d) => {
+        /* toggle active on an existing code: {id, active} */
+        if (d.id && typeof d.active === "boolean" && !d.currency) {
+          const e = store.redeemCodes.find((x) => x && x.id === String(d.id));
+          if (!e) {
+            sendJsonStatus(res, 404, { ok: false, error: "code not found" });
+            return;
+          }
+          e.active = d.active; saveStore();
+          audit(d.active ? "code_enabled" : "code_disabled", e.hint);
+          sendJson(res, { ok: true, entry: redeemView(e) });
+          return;
+        }
+        const currency = d.currency === "granite" ? "sCoins"
+          : REDEEM_CURRENCIES.includes(d.currency)
+            ? d.currency : null;
+        const amount = Math.floor(Number(d.amount));
+        if (!currency || !Number.isFinite(amount) ||
+            amount < 1 || amount > 10000000) {
+          sendJsonStatus(res, 400, { ok: false, error:
+            "currency (coins|sCoins) and amount 1-10000000 required" });
+          return;
+        }
+        /* defaults: normal coin one-time, S coin repeatable */
+        const repeatable = (typeof d.repeatable === "boolean")
+          ? d.repeatable : (currency === "sCoins");
+        let maxUses = null;
+        if (!repeatable) maxUses = 1;
+        else if (d.maxUses !== null && d.maxUses !== undefined &&
+                 d.maxUses !== "") {
+          maxUses = Math.floor(Number(d.maxUses));
+          if (!Number.isFinite(maxUses) || maxUses < 1 ||
+              maxUses > 1000000) {
+            sendJsonStatus(res, 400, { ok: false,
+              error: "maxUses must be 1-1000000 or empty" });
+            return;
+          }
+        }
+        let display = String(d.code || "").trim();
+        if (display) {
+          const norm = normCode(display);
+          if (!/^[A-Z0-9_]{4,32}$/.test(norm)) {
+            sendJsonStatus(res, 400, { ok: false, error:
+              "code must be 4-32 letters/numbers (hyphens ok)" });
+            return;
+          }
+          display = norm;
+        } else {
+          /* generated: normal coin 16 chars, S coin 24 chars */
+          display = genCode(currency === "sCoins" ? 24 : 16);
+        }
+        /* expiry: owner chooses days / hours / minutes (0 = never),
+           or an absolute expiresAt timestamp */
+        let expiresAt = null;
+        const expMs = durationMs({
+          days: d.expiryDays ?? d.expiresInDays,
+          hours: d.expiryHours ?? d.expiresInHours,
+          minutes: d.expiryMinutes ?? d.expiresInMinutes });
+        if (expMs < 0) {
+          sendJsonStatus(res, 400, { ok: false, error:
+            "expiry days/hours/minutes must be 0 or more" });
+          return;
+        }
+        if (expMs > 0) expiresAt = now() + expMs;
+        else if (d.expiresAt) {
+          const t = Math.floor(Number(d.expiresAt));
+          if (!Number.isFinite(t) || t <= now()) {
+            sendJsonStatus(res, 400, { ok: false,
+              error: "expiresAt must be in the future" });
+            return;
+          }
+          expiresAt = t;
+        }
+        const norm = normCode(display);
+        const hash = sha256(norm);
+        if (store.redeemCodes.some((e) => e && e.codeHash === hash)) {
+          sendJsonStatus(res, 409, { ok: false,
+            error: "this code already exists" });
+          return;
+        }
+        const entry = { id: crypto.randomBytes(12).toString("hex"),
+          codeHash: hash,
+          hint: norm.slice(0, 2) + "••" + norm.slice(-2),
+          currency, amount, repeatable, maxUses,
+          uses: 0, redeemedBy: [], active: true, expiresAt,
+          createdAt: now() };
+        store.redeemCodes.push(entry);
+        if (store.redeemCodes.length > 5000)
+          store.redeemCodes = store.redeemCodes.slice(-5000);
+        saveStore();
+        audit("code_created", currency + " " + amount +
+          (repeatable ? " repeatable" : " one-time") +
+          (expiresAt ? " expires " + new Date(expiresAt).toISOString() : ""));
+        /* plain code returned ONCE; only the hash is stored */
+        sendJson(res, { ok: true, code: display,
+          entry: redeemView(entry) });
+      });
+      return;
+    }
+    sendJsonStatus(res, 405, { ok: false, error: "method not allowed" });
+    return;
+  }
+  if (pathname === "/admin/pass-config" ||
+      pathname === "/admin/spass" || pathname === "/admin/pass") {
+    if (!adminGate(req, res)) return;
+    if (req.method === "GET") {
+      const cfg = passConfig();
+      sendJson(res, { ok: true, version: VERSION, serverTime: now(),
+        pass_config: cfg, config: cfg,
+        known_items: Object.values(knownPassItems()) });
+      return;
+    }
+    if (req.method === "POST") {
+      readJsonBody(req, res, 65536, (d) => {
+        const input = (d.pass_config && typeof d.pass_config === "object")
+          ? d.pass_config
+          : (d.config && typeof d.config === "object") ? d.config : d;
+        const saved = savePassConfig(input);
+        if (saved.error) {
+          sendJsonStatus(res, 400, { ok: false, error: saved.error });
+          return;
+        }
+        sendJson(res, { ok: true, version: VERSION, serverTime: now(),
+          pass_config: saved.config, config: saved.config,
+          season_reset: saved.season_reset,
+          known_items: Object.values(knownPassItems()) });
+      });
+      return;
+    }
+    sendJsonStatus(res, 405, { ok: false, error: "method not allowed" });
+    return;
+  }
+  if (pathname === "/pass-config" && req.method === "GET") {
+    /* public: game rewards render karne ke liye (progress me bhi
+       pass_config aata hai); koi secret nahi hai isme. */
+    sendJson(res, { ok: true, version: VERSION, serverTime: now(),
+      pass_config: passConfig() });
+    return;
+  }
+  if (pathname === "/name-check") {
+    /* nickname availability (live typing + bot-name check).
+       WS name_check is hello-authenticated; HTTP is public
+       (names are public in game) but IP rate-limited.
+       GET ?name=X -> {available,reason,...}
+       POST {names:[...]} -> {results:[...], taken:[...]} */
+    if (!nameCheckRateOk(req)) {
+      sendJsonStatus(res, 429, { ok: false,
+        error: "too many checks" });
+      return;
+    }
+    if (req.method === "GET") {
+      const r = nicknameAvailability(query.get("name") || "", null);
+      sendJson(res, Object.assign({ ok: true,
+        serverTime: now() }, r));
+      return;
+    }
+    if (req.method === "POST") {
+      readJsonBody(req, res, 16384, (d) => {
+        const names = Array.isArray(d.names)
+          ? d.names.slice(0, 200)
+          : (d.name ? [d.name] : []);
+        const results = names.map((n) =>
+          nicknameAvailability(n, null));
+        sendJson(res, { ok: true, serverTime: now(), results,
+          taken: results.filter((r) => !r.available)
+            .map((r) => r.name) });
+      });
+      return;
+    }
+    sendJsonStatus(res, 405, { ok: false,
+      error: "method not allowed" });
+    return;
+  }
+  if (pathname === "/billboard-info" && req.method === "GET") {
+    /* public: game polls this at boot/match load; refetch the
+       photo only when updated_at differs from its cached copy */
+    sendJson(res, billboardInfo());
+    return;
+  }
+  if ((pathname === "/billboard-image" ||
+      pathname === "/billboard.jpg" ||
+      pathname === "/billboard.png") &&
+      (req.method === "GET" || req.method === "HEAD")) {
+    serveBillboardImage(req, res, query);
+    return;
+  }
+  if (pathname === "/admin/billboard") {
+    if (!adminGate(req, res)) return;
+    if (req.method === "GET") {
+      sendJson(res, billboardInfo());
+      return;
+    }
+    if (req.method === "POST") {
+      handleBillboardUpload(req, res);
+      return;
+    }
+    if (req.method === "DELETE") {
+      try {
+        sendJson(res, deleteBillboard());
+      } catch (e) {
+        noteFailure("error",
+          "billboard delete failed: " + e.message);
+        sendJsonStatus(res, 500, { ok: false,
+          error: "could not remove photo on server" });
+      }
+      return;
+    }
+    sendJsonStatus(res, 405, { ok: false,
+      error: "method not allowed" });
+    return;
+  }
+  if (pathname === "/content-update" && req.method === "GET") {
+    /* public: game boot par chhota update check karta hai */
+    sendJson(res, contentUpdateView(query.get("have")));
+    return;
+  }
+  if (pathname === "/content-update/pack" &&
+      (req.method === "GET" || req.method === "HEAD")) {
+    serveContentPack(req, res, query);
+    return;
+  }
+  if (pathname === "/admin/content-update") {
+    if (!adminGate(req, res)) return;
+    if (req.method === "GET") {
+      sendJson(res, contentUpdateView(0));
+      return;
+    }
+    if (req.method === "POST") {
+      handleContentPackUpload(req, res, query);
+      return;
+    }
+    if (req.method === "DELETE") {
+      store.contentUpdate = null;
+      saveStore();
+      adminLog("info", "content update unpublished");
+      sendJson(res, contentUpdateView(0));
+      return;
+    }
+    sendJsonStatus(res, 405, { ok: false,
+      error: "method not allowed" });
+    return;
+  }
+  if (pathname === "/lobby-music-info" && req.method === "GET") {
+    /* public: game polls this at boot/lobby entry; refetch the
+       track only when updated_at differs from its cached copy */
+    sendJson(res, lobbyMusicInfo());
+    return;
+  }
+  if (pathname === "/lobby-music-file" &&
+      (req.method === "GET" || req.method === "HEAD")) {
+    serveLobbyMusicFile(req, res, query);
+    return;
+  }
+  if (pathname === "/admin/lobby-music") {
+    if (!adminGate(req, res)) return;
+    if (req.method === "GET") {
+      sendJson(res, lobbyMusicInfo());
+      return;
+    }
+    if (req.method === "POST") {
+      handleLobbyMusicUpload(req, res, query);
+      return;
+    }
+    if (req.method === "DELETE") {
+      try {
+        sendJson(res, deleteLobbyMusic());
+      } catch (e) {
+        noteFailure("error",
+          "lobby music delete failed: " + e.message);
+        sendJsonStatus(res, 500, { ok: false,
+          error: "could not remove music on server" });
+      }
+      return;
+    }
+    sendJsonStatus(res, 405, { ok: false,
+      error: "method not allowed" });
+    return;
+  }
+  if (pathname === "/game-config" && req.method === "GET") {
+    /* public player read; unsent scheduled mails hidden */
+    const cfg = publicGameConfig();
+    sendJson(res, { ok: true, version: VERSION, serverTime: now(),
+      game_config: cfg, config: cfg });
+    return;
+  }
+  if (pathname === "/admin/game-config" ||
+      pathname === "/admin/game-config/reset") {
+    if (!adminGate(req, res)) return;
+    if (req.method === "GET" &&
+        pathname === "/admin/game-config") {
+      const cfg = gameConfig();
+      sendJson(res, { ok: true, version: VERSION,
+        serverTime: now(), game_config: cfg, config: cfg,
+        sections: GameConfig.SECTIONS });
+      return;
+    }
+    if (req.method === "POST") {
+      readJsonBody(req, res, 262144, (d) => {
+        if (pathname === "/admin/game-config/reset") {
+          const sections = Array.isArray(d.sections)
+            ? d.sections
+            : (d.section ? [String(d.section)] : null);
+          const r = resetGameConfigSections(sections);
+          if (r.error) {
+            sendJsonStatus(res, 422, { ok: false, error: r.error });
+            return;
+          }
+          audit("game_config_reset", r.changed.join(","));
+          sendJson(res, { ok: true, version: VERSION,
+            serverTime: now(), game_config: r.config,
+            config: r.config, reset: r.changed });
+          return;
+        }
+        const input = (d.game_config &&
+            typeof d.game_config === "object")
+          ? d.game_config
+          : (d.config && typeof d.config === "object")
+            ? d.config : d;
+        const saved = saveGameConfig(input);
+        if (saved.error) {
+          sendJsonStatus(res, 422, { ok: false,
+            error: saved.error });
+          return;
+        }
+        audit("game_config_saved", saved.changed.join(","));
+        sendJson(res, { ok: true, version: VERSION,
+          serverTime: now(), game_config: saved.config,
+          config: saved.config, changed: saved.changed });
+      });
+      return;
+    }
+    sendJsonStatus(res, 405, { ok: false,
+      error: "method not allowed" });
+    return;
+  }
+  if (pathname === "/admin/suspend" ||
+      pathname === "/admin/unsuspend") {
+    if (!adminGate(req, res)) return;
+    if (req.method !== "POST") {
+      sendJsonStatus(res, 405, { ok: false,
+        error: "method not allowed" });
+      return;
+    }
+    readJsonBody(req, res, 16384, (d) => {
+      const uid = resolvePlayerUidInput(d.uid || "");
+      if (!uid) {
+        sendJsonStatus(res, 422, { ok: false,
+          error: "valid uid required",
+          message: "valid uid required" });
+        return;
+      }
+      if (!accountByUid(uid) && !store.players[uid]) {
+        sendJsonStatus(res, 404, { ok: false,
+          error: "player not found" });
+        return;
+      }
+      if (pathname === "/admin/unsuspend") {
+        clearSuspend(uid); saveStore();
+        audit("unsuspend", "uid " + uid);
+        sendJson(res, Object.assign({ ok: true, uid },
+          suspendFields(null),
+          { player: adminPlayerView(uid, 20) }));
+        return;
+      }
+      const parsed = parseSuspendUntil(d);
+      if (parsed.error) {
+        sendJsonStatus(res, 422, { ok: false,
+          error: parsed.error });
+        return;
+      }
+      const reason = String(d.reason || "").trim().slice(0, 200);
+      const wasOnline = clients.has(uid);
+      const s = setSuspend(uid, parsed.until, reason);
+      const acc = accountByUid(uid);
+      if (acc) recordHistory(acc, "suspended", reason);
+      audit("suspend", "uid " + uid + " until " +
+        new Date(parsed.until).toISOString() + " " + reason);
+      sendJson(res, Object.assign({ ok: true, uid,
+          disconnected: wasOnline },
+        suspendFields(s),
+        { suspend_remaining_ms: s
+            ? Math.max(0, s.suspend_until - now()) : 0,
+          player: adminPlayerView(uid, 20) }));
+    });
+    return;
+  }
+  if (pathname === "/admin/items") {
+    if (!adminGate(req, res)) return;
+    if (!Array.isArray(store.catalogItems)) store.catalogItems = [];
+    if (req.method === "GET") {
+      const items = store.catalogItems.map(itemView).reverse();
+      sendJson(res, { ok: true, version: VERSION, serverTime: now(),
+        count: items.length, items });
+      return;
+    }
+    if (req.method === "DELETE") {
+      const id = String(query.get("id") || "");
+      const before = store.catalogItems.length;
+      store.catalogItems = store.catalogItems.filter((it) => it.id !== id);
+      if (store.catalogItems.length === before) {
+        sendJsonStatus(res, 404, { ok: false, error: "item not found" });
+        return;
+      }
+      saveStore();
+      adminLog("info", "catalog item deleted " + id.slice(0, 12));
+      sendJson(res, { ok: true, deleted: id });
+      return;
+    }
+    if (req.method === "POST") {
+      readJsonBody(req, res, 16384, (d) => {
+        const type = ITEM_TYPES.includes(d.type) ? d.type : null;
+        const name = String(d.name || "").trim().slice(0, 80);
+        const price = Math.floor(Number(d.price));
+        const currency = REDEEM_CURRENCIES.includes(d.currency)
+          ? d.currency : "coins";
+        const rarity = ITEM_RARITIES.includes(d.rarity)
+          ? d.rarity : "common";
+        const modelUrl = cleanHttpUrl(d.modelUrl);
+        const iconUrl = cleanHttpUrl(d.iconUrl);
+        if (!type || !name || !Number.isFinite(price) ||
+            price < 0 || price > 100000000 ||
+            modelUrl === null || iconUrl === null) {
+          sendJsonStatus(res, 400, { ok: false, error:
+            "type, name, price>=0 and http(s) model/icon URLs required" });
+          return;
+        }
+        const section = String(d.section || "").trim().slice(0, 40);
+        const active = d.active !== false;
+        const id = String(d.id || "").trim().slice(0, 64);
+        let item = id
+          ? store.catalogItems.find((it) => it && it.id === id) : null;
+        if (item) {
+          Object.assign(item, { type, name, modelUrl, iconUrl, price,
+            currency, rarity, section, active, updatedAt: now() });
+        } else {
+          item = { id: crypto.randomBytes(12).toString("hex"),
+            type, name, modelUrl, iconUrl, price, currency, rarity,
+            section, active, createdAt: now(), updatedAt: now() };
+          store.catalogItems.push(item);
+          if (store.catalogItems.length > 2000)
+            store.catalogItems = store.catalogItems.slice(-2000);
+        }
+        saveStore();
+        adminLog("info", "catalog item saved " + type + " " + name);
+        sendJson(res, { ok: true, item: itemView(item) });
+      });
+      return;
+    }
+    sendJsonStatus(res, 405, { ok: false, error: "method not allowed" });
+    return;
+  }
+
+  /* ---------- game control / events / player actions (v2.6.0) ---------- */
+  if (pathname === "/game-status" && req.method === "GET") {
+    /* public: game shows maintenance / notice / events on open */
+    sendJson(res, gameStatusView());
+    return;
+  }
+  if (pathname === "/events" && req.method === "GET") {
+    const events = (Array.isArray(store.events) ? store.events : [])
+      .map(eventView).filter((e) => e.live);
+    sendJson(res, { ok: true, version: VERSION, serverTime: now(),
+      count: events.length, events });
+    return;
+  }
+  if (pathname === "/rewards/claim" && req.method === "POST") {
+    /* player claims admin mail rewards; needs account session
+       or the device token that owns the UID */
+    readJsonBody(req, res, 4096, (d) => {
+      const uid = cleanUid(d.uid || "");
+      if (!uid) {
+        sendJsonStatus(res, 400, { ok: false, error: "valid uid required" });
+        return;
+      }
+      const acc = d.session ? accountForSession(uid, String(d.session)) : null;
+      const known = store.players[uid];
+      const tokenOk = d.deviceToken && known && known.tokenHash &&
+        String(d.deviceToken).length >= 24 &&
+        known.tokenHash === sha256(String(d.deviceToken));
+      if (!acc && !tokenOk) {
+        sendJsonStatus(res, 401, { ok: false, error: "login required" });
+        return;
+      }
+      if (banInfo(uid)) {
+        sendJsonStatus(res, 403, { ok: false, error: "account banned" });
+        return;
+      }
+      const pending = pendingRewards(uid);
+      let coins = 0, sCoins = 0; const items = [], messages = [];
+      for (const r of pending) {
+        r.claimed = true; r.claimedAt = now(); r.read = true;
+        if (r.currency === "coins") coins += r.amount || 0;
+        if (r.currency === "sCoins" || r.currency === "granite")
+          sCoins += r.amount || 0;
+        if (r.itemId || r.itemName) {
+          const granted = grantOwnedItem(uid, r.itemId,
+            r.itemName, "MAIL", 1);
+          items.push(granted.id);
+        }
+        if (r.message) messages.push(r.message);
+      }
+      if (coins || sCoins)
+        grantReward(uid, { coins, granite: sCoins });
+      if (acc && pending.length)
+        recordHistory(acc, "admin_reward",
+          "coins +" + coins + " sCoins +" + sCoins +
+          (items.length ? " items " + items.join(",") : ""));
+      saveStore();
+      const bal = balanceView(uid);
+      sendJson(res, { ok: true, claimed: pending.length,
+        coins, sCoins, granite: sCoins, items, messages,
+        balance: bal, balances: bal,
+        creditedToAccount: true, serverTime: now() });
+    });
+    return;
+  }
+  if (pathname === "/admin/control") {
+    if (!adminGate(req, res)) return;
+    if (req.method === "GET") {
+      sendJson(res, { ok: true, version: VERSION, serverTime: now(),
+        control: gameControl(),
+        status: gameStatusView(),
+        online: clients.size, rooms: rooms.size,
+        accounts: Object.keys(store.accounts).length,
+        bans: Object.keys(store.bans || {}).filter((u) => banInfo(u)).length,
+        audit: (store.audit || []).slice(-100).reverse() });
+      return;
+    }
+    if (req.method === "POST") {
+      readJsonBody(req, res, 16384, (d) => {
+        const c = gameControl();
+        const changed = [];
+        if (d.maintenance && typeof d.maintenance === "object") {
+          const m = d.maintenance;
+          const ms = durationMs(m);
+          if (ms < 0) {
+            sendJsonStatus(res, 400, { ok: false,
+              error: "maintenance days/hours/minutes must be 0 or more" });
+            return;
+          }
+          c.maintenance.on = !!m.on;
+          c.maintenance.message =
+            String(m.message || "").trim().slice(0, 300);
+          c.maintenance.until = (m.on && ms > 0) ? now() + ms : null;
+          changed.push("maintenance " + (m.on ? "ON" : "OFF"));
+          if (m.on) {
+            /* maintenance kicks everyone online */
+            clients.forEach((conn) => {
+              try {
+                send(conn, { t: "error", code: "maintenance",
+                  msg: c.maintenance.message ||
+                    "Server maintenance. Please try again later." });
+                conn.close();
+              } catch (e) { /* already gone */ }
+            });
+          }
+        }
+        if (d.features && typeof d.features === "object") {
+          for (const k of ["matchmaking", "worldChat", "redeem", "store"])
+            if (typeof d.features[k] === "boolean") {
+              c.features[k] = d.features[k];
+              changed.push(k + " " + (d.features[k] ? "ON" : "OFF"));
+            }
+        }
+        if (d.notice && typeof d.notice === "object") {
+          c.notice = {
+            title: String(d.notice.title || "").trim().slice(0, 120),
+            body: String(d.notice.body || "").trim().slice(0, 1000),
+            active: !!d.notice.active };
+          changed.push("notice " + (c.notice.active ? "ON" : "OFF"));
+        }
+        if (d.version && typeof d.version === "object") {
+          c.version = {
+            minVersion: String(d.version.minVersion || "").trim().slice(0, 24),
+            forceUpdate: !!d.version.forceUpdate,
+            message: String(d.version.message || "").trim().slice(0, 300) };
+          changed.push("version control");
+        }
+        if (d.rewards && typeof d.rewards === "object") {
+          const cm = Number(d.rewards.coinMultiplier);
+          const xm = Number(d.rewards.xpMultiplier);
+          if (Number.isFinite(cm) && cm >= 0 && cm <= 100)
+            c.rewards.coinMultiplier = cm;
+          if (Number.isFinite(xm) && xm >= 0 && xm <= 100)
+            c.rewards.xpMultiplier = xm;
+          changed.push("reward multipliers");
+        }
+        if (!changed.length) {
+          sendJsonStatus(res, 400, { ok: false,
+            error: "nothing to change" });
+          return;
+        }
+        saveStore();
+        audit("control", changed.join(", "));
+        sendJson(res, { ok: true, control: c, changed });
+      });
+      return;
+    }
+    sendJsonStatus(res, 405, { ok: false, error: "method not allowed" });
+    return;
+  }
+  if (pathname === "/admin/events") {
+    if (!adminGate(req, res)) return;
+    if (!Array.isArray(store.events)) store.events = [];
+    if (req.method === "GET") {
+      const events = store.events.map(eventView).reverse();
+      sendJson(res, { ok: true, version: VERSION, serverTime: now(),
+        count: events.length, events });
+      return;
+    }
+    if (req.method === "DELETE") {
+      const id = String(query.get("id") || "");
+      const before = store.events.length;
+      store.events = store.events.filter((e) => e.id !== id);
+      if (store.events.length === before) {
+        sendJsonStatus(res, 404, { ok: false, error: "event not found" });
+        return;
+      }
+      saveStore(); audit("event_deleted", id.slice(0, 12));
+      sendJson(res, { ok: true, deleted: id });
+      return;
+    }
+    if (req.method === "POST") {
+      readJsonBody(req, res, 16384, (d) => {
+        /* toggle: {id, active} */
+        if (d.id && typeof d.active === "boolean" && !d.title) {
+          const e = store.events.find((x) => x && x.id === String(d.id));
+          if (!e) {
+            sendJsonStatus(res, 404, { ok: false, error: "event not found" });
+            return;
+          }
+          e.active = d.active; saveStore();
+          audit(d.active ? "event_enabled" : "event_disabled", e.title);
+          sendJson(res, { ok: true, event: eventView(e) });
+          return;
+        }
+        const title = String(d.title || "").trim().slice(0, 120);
+        if (!title) {
+          sendJsonStatus(res, 400, { ok: false, error: "title required" });
+          return;
+        }
+        const startMs = durationMs({ days: d.startInDays,
+          hours: d.startInHours, minutes: d.startInMinutes });
+        const durMs = durationMs(d);
+        if (startMs < 0 || durMs < 0) {
+          sendJsonStatus(res, 400, { ok: false,
+            error: "event days/hours/minutes must be 0 or more" });
+          return;
+        }
+        const startsAt = startMs > 0 ? now() + startMs : now();
+        const endsAt = durMs > 0 ? startsAt + durMs : null;
+        const id = String(d.id || "").trim().slice(0, 64);
+        let e = id ? store.events.find((x) => x && x.id === id) : null;
+        const fields = { title,
+          body: String(d.body || "").trim().slice(0, 1000),
+          reward: String(d.reward || "").trim().slice(0, 200),
+          startsAt, endsAt, active: d.active !== false };
+        if (e) Object.assign(e, fields);
+        else {
+          e = Object.assign({ id: crypto.randomBytes(12).toString("hex"),
+            createdAt: now() }, fields);
+          store.events.push(e);
+          if (store.events.length > 200)
+            store.events = store.events.slice(-200);
+        }
+        saveStore(); audit("event_saved", title);
+        sendJson(res, { ok: true, event: eventView(e) });
+      });
+      return;
+    }
+    sendJsonStatus(res, 405, { ok: false, error: "method not allowed" });
+    return;
+  }
+  if (pathname === "/admin/audit" && req.method === "GET") {
+    if (!adminGate(req, res)) return;
+    sendJson(res, { ok: true, version: VERSION, serverTime: now(),
+      audit: (store.audit || []).slice(-200).reverse() });
+    return;
+  }
+  if (pathname === "/admin/player-action" && req.method === "POST") {
+    if (!adminGate(req, res)) return;
+    readJsonBody(req, res, 16384, (d) => {
+      const uid = resolvePlayerUidInput(d.uid || "");
+      const action = String(d.action || "").trim();
+      if (!uid || !action) {
+        sendJsonStatus(res, 400, { ok: false,
+          error: "uid and action required",
+          message: "uid and action required" });
+        return;
+      }
+      const acc = accountByUid(uid);
+      const known = store.players[uid];
+      if (!acc && !known && action !== "unban" &&
+          action !== "unsuspend") {
+        sendJsonStatus(res, 404, { ok: false,
+          error: "player not found",
+          message: "player not found" });
+        return;
+      }
+      const reason = String(d.reason || "").trim().slice(0, 200);
+      const ms = durationMs(d);
+      const amount = Math.floor(Number(d.amount));
+      const currency = d.currency === "granite" ? "sCoins"
+        : REDEEM_CURRENCIES.includes(d.currency)
+          ? d.currency : "coins";
+      const done = (extra) => {
+        saveStore();
+        audit(action, "uid " + uid +
+          (extra && extra.detail ? " " + extra.detail : ""));
+        sendJson(res, Object.assign({ ok: true, uid, action,
+          player: adminPlayerView(uid, 20) }, extra || {}));
+      };
+      const bad = (code, error) =>
+        sendJsonStatus(res, code,
+          { ok: false, error, message: error });
+      switch (action) {
+        case "ban": {
+          if (ms < 0) return bad(400, "ban days/hours/minutes must be 0 or more (0 = permanent)");
+          if (!store.bans) store.bans = {};
+          store.bans[uid] = { reason, at: now(),
+            until: ms > 0 ? now() + ms : null };
+          if (acc) { acc.sessions = {}; recordHistory(acc, "banned", reason); }
+          const conn = clients.get(uid);
+          if (conn) {
+            try {
+              send(conn, { t: "error", code: "banned",
+                msg: banMessage(store.bans[uid]) });
+              conn.close();
+            } catch (e) { /* already gone */ }
+          }
+          return done({ banned: true, disconnected: !!conn,
+            until: store.bans[uid].until, detail: reason });
+        }
+        case "unban": {
+          if (store.bans) delete store.bans[uid];
+          if (acc) recordHistory(acc, "unbanned", "");
+          return done({ banned: false });
+        }
+        case "suspend": {
+          const parsed = parseSuspendUntil(d);
+          if (parsed.error) return bad(422, parsed.error);
+          const wasOnline = clients.has(uid);
+          const s = setSuspend(uid, parsed.until, reason);
+          if (acc) recordHistory(acc, "suspended", reason);
+          return done(Object.assign(suspendFields(s), {
+            disconnected: wasOnline,
+            suspend_remaining_ms: s
+              ? Math.max(0, s.suspend_until - now()) : 0,
+            detail: reason }));
+        }
+        case "unsuspend": {
+          clearSuspend(uid);
+          if (acc) recordHistory(acc, "unsuspended", "");
+          return done(Object.assign(suspendFields(null),
+            { suspend_remaining_ms: 0 }));
+        }
+        case "mute": {
+          if (ms < 0) return bad(400, "mute days/hours/minutes must be 0 or more (0 = permanent)");
+          if (!store.mutes) store.mutes = {};
+          store.mutes[uid] = { reason, at: now(),
+            until: ms > 0 ? now() + ms : null };
+          return done({ muted: true, until: store.mutes[uid].until,
+            detail: reason });
+        }
+        case "unmute": {
+          if (store.mutes) delete store.mutes[uid];
+          return done({ muted: false });
+        }
+        case "kick": {
+          const conn = clients.get(uid);
+          if (!conn) {
+            audit(action, "uid " + uid + " was offline");
+            return sendJson(res, { ok: false, uid, action,
+              kicked: false, disconnected: false,
+              error: "player is offline",
+              message: "player is offline",
+              detail: "was offline",
+              player: adminPlayerView(uid, 20) });
+          }
+          disconnectPlayer(uid, { t: "error", code: "kicked",
+            msg: reason || "Kicked by admin." });
+          return done({ kicked: true, disconnected: true,
+            detail: reason });
+        }
+        case "give":
+        case "take":
+        case "set": {
+          if (d.currency !== undefined &&
+              !["coins", "sCoins", "granite"].includes(d.currency))
+            return bad(400,
+              "currency must be coins, sCoins or granite");
+          if (!Number.isFinite(amount) || amount < 0 || amount > 100000000)
+            return bad(400, "amount must be 0-100000000");
+          const delta = action === "take" ? -amount : amount;
+          /* real store.balances, works with no cloud save */
+          const adj = adjustBalance(uid, currency, delta,
+            action === "set" ? amount : null);
+          recordHistoryUid(uid, "admin_" + action,
+            currency + " " + (action === "set" ? "= " : delta >= 0 ? "+" : "") +
+            (action === "set" ? amount : delta) +
+            " -> " + adj.balance);
+          const conn = clients.get(uid);
+          if (conn) {
+            send(conn, { t: "admin_currency",
+              currency, balance: adj.balance,
+              balances: adj.balances });
+            sendProgress(conn);
+          }
+          return done({ balance: adj.balance,
+            balances: adj.balances,
+            coins: adj.balances.coins,
+            granite: adj.balances.granite,
+            sCoins: adj.balances.granite, currency,
+            detail: currency + " -> " + adj.balance });
+        }
+        case "grant_item": {
+          const itemId = String(d.itemId || "").trim().slice(0, 120);
+          const itemName = String(d.itemName || "").trim().slice(0, 120);
+          if (!itemId && !itemName)
+            return bad(400, "itemId or itemName required");
+          const meta = resolveItem(itemId, itemName);
+          const entry = queueReward(uid, {
+            currency: null, amount: 0,
+            itemId: meta.id, itemName: meta.name,
+            itemSection: meta.section,
+            title: reason || "Admin item",
+            body: meta.name,
+            message: reason || "Admin item" });
+          recordHistoryUid(uid, "admin_item", meta.name);
+          const conn = clients.get(uid);
+          if (conn) send(conn, { t: "notice",
+            msg: "You received " + meta.name + " — check Mail" });
+          return done({ queued: true, mailId: entry.id,
+            item: { id: meta.id, name: meta.name,
+              section: meta.section },
+            item_id: meta.id, item_name: meta.name,
+            detail: meta.name });
+        }
+        case "send_mail": {
+          if (d.currency !== undefined &&
+              !["coins", "sCoins", "granite"].includes(d.currency))
+            return bad(400,
+              "currency must be coins, sCoins or granite");
+          const message = String(d.message || "").trim().slice(0, 500);
+          if (!message && !(amount > 0))
+            return bad(400, "message or coin amount required");
+          const rawItemId =
+            String(d.itemId || "").trim().slice(0, 120);
+          const rawItemName =
+            String(d.itemName || "").trim().slice(0, 120);
+          const meta = (rawItemId || rawItemName)
+            ? resolveItem(rawItemId, rawItemName) : null;
+          const entry = queueReward(uid, {
+            currency: amount > 0 ? currency : null,
+            amount: amount > 0 ? amount : 0,
+            itemId: meta ? meta.id : null,
+            itemName: meta ? meta.name : null,
+            itemSection: meta ? meta.section : null,
+            title: String(d.title || "").trim().slice(0, 120) ||
+              message.split("\n")[0].slice(0, 120) || "Admin mail",
+            body: message,
+            message });
+          return done({ mailId: entry.id, detail: message.slice(0, 80) });
+        }
+        case "rename": {
+          const claimed = tryClaimName(d.name || "", uid);
+          if (!claimed.ok)
+            return sendJsonStatus(res,
+              claimed.code === "name_taken" ? 409 : 400,
+              { ok: false, code: claimed.code,
+                error: claimed.msg });
+          const final = claimed.name;
+          if (store.players[uid]) store.players[uid].name = final;
+          if (acc) acc.name = final;
+          const conn = clients.get(uid);
+          if (conn) { conn.name = final;
+            send(conn, { t: "name_result", ok: true, name: final, msg: "" }); }
+          return done({ name: final, detail: final });
+        }
+        case "logout_all": {
+          if (acc) acc.sessions = {};
+          const disconnected = disconnectPlayer(uid,
+            { t: "error", code: "logged_out",
+              msg: "Logged out by admin." });
+          return done({ disconnected,
+            detail: "sessions cleared" });
+        }
+        case "reset_progress": {
+          resetPlayerProgress(uid);
+          recordHistoryUid(uid, "admin_reset_progress", reason);
+          return done({ reset: true,
+            balance: balanceView(uid),
+            balances: balanceView(uid), detail: reason });
+        }
+        case "delete_account": {
+          const disconnected = deletePlayerData(uid);
+          saveStore();
+          audit(action, "uid " + uid);
+          return sendJson(res, { ok: true, uid, action,
+            deleted: true, disconnected });
+        }
+        default:
+          return bad(400, "unknown action: " + action);
+      }
+    });
+    return;
+  }
+  if (pathname === "/admin/stats") {
+    if (!adminReadGate(req, res)) return;
+    sendJson(res, adminStats()); return;
+  }
   if (pathname === "/admin/players") {
-    sendJson(res, adminPlayers()); return;
+    if (!adminReadGate(req, res)) return;
+    /* ?search=<gaming_uid|nickname|username|uid substring>
+       (alias ?q=) and ?sort=oldest|newest, both optional */
+    sendJson(res, adminPlayers({
+      search: query.get("search") || query.get("q") || "",
+      sort: String(query.get("sort") || "").toLowerCase()
+    })); return;
   }
   if (pathname === "/admin/player") {
-    const uid = cleanUid(query.get("uid") || "");
+    if (!adminReadGate(req, res)) return;
+    const uid = resolvePlayerUidInput(query.get("uid") || "");
     const view = uid ? adminPlayerView(uid, HISTORY_CAP) : null;
     if (!view) {
       res.writeHead(404, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: false, error: "player not found",
+      res.end(JSON.stringify({ ok: false,
+        error: "player not found", message: "player not found",
         serverTime: now() }));
       return;
     }
@@ -1836,6 +7656,7 @@ const server = http.createServer((req, res) => {
     return;
   }
   if (pathname === "/admin/logs") {
+    if (!adminReadGate(req, res)) return;
     /* newest first; ?level=info|warn|error, ?limit=1..200 (default 100) */
     const level = query.get("level");
     let limit = parseInt(query.get("limit") || "100", 10);
@@ -1849,6 +7670,7 @@ const server = http.createServer((req, res) => {
     return;
   }
   if (pathname === "/admin/failures") {
+    if (!adminReadGate(req, res)) return;
     sendJson(res, Object.assign({ ok: true }, failuresView(), {
       uptimeSec: Math.round((now() - startedAt) / 1000),
       restarts: null,
@@ -1952,12 +7774,193 @@ function onCred(r){
 </script></body>`);
     return;
   }
+
+  if (pathname === "/servers" && req.method === "GET") {
+    /* public: game server list padhta hai (sirf naam+URL, no secret) */
+    const mode = serverMode();
+    sendJson(res, { ok: true, version: VERSION, serverTime: now(),
+      mode: mode.mode, manualId: mode.manualId,
+      servers: serverList().filter((x) => x.enabled !== false)
+        .map(serverView) });
+    return;
+  }
+  if (pathname === "/admin/push") {
+    if (!adminGate(req, res)) return;
+    v27Store();
+    if (req.method === "GET") {
+      sendJson(res, { ok: true,
+        registered: Object.keys(store.fcmTokens).length,
+        queued: (store.pushQueue || []).filter((x) => !x.sent).length,
+        online: clients.size });
+      return;
+    }
+    if (req.method === "POST") {
+      readJsonBody(req, res, 4096, (d) => {
+        const title = String(d.title || "").trim().slice(0, 80);
+        const body = String(d.body || d.message || "").trim().slice(0, 300);
+        if (!title || !body) {
+          sendJsonStatus(res, 400, { ok: false,
+            error: "title and message required" });
+          return;
+        }
+        const target = resolvePushTarget(
+          d.target ?? d.uid ?? d.gaming_uid ?? d.name ?? "all");
+        if (target === "") {
+          sendJsonStatus(res, 404, { ok: false,
+            error: "player not found" });
+          return;
+        }
+        let queued = 0, onlineNotified = 0;
+        const uids = target ? [target]
+          : [...new Set([...Object.keys(store.fcmTokens),
+              ...clients.keys()])];
+        for (const uid of uids) {
+          const r = pushNotify(uid, title, body);
+          if (r.queued) queued++;
+          if (r.online) onlineNotified++;
+        }
+        audit("admin_push", (target || "all") + " q=" + queued);
+        const tAcc = target ? accountByUid(target) : null;
+        sendJson(res, { ok: true, target: target || "all",
+          uid: target || null,
+          gaming_uid: target ? gamingUidOf(target) : null,
+          name: target ? ((tAcc && (tAcc.name || tAcc.username)) ||
+            (store.players[target] || {}).name || null) : null,
+          queued, onlineNotified,
+          registered: Object.keys(store.fcmTokens).length });
+      });
+      return;
+    }
+    sendJsonStatus(res, 405, { ok: false, error: "method not allowed" });
+    return;
+  }
+  if (pathname === "/admin/servers") {
+    if (!adminGate(req, res)) return;
+    if (req.method === "GET") {
+      const mode = serverMode();
+      sendJson(res, { ok: true, mode: mode.mode,
+        manualId: mode.manualId,
+        servers: serverList().map(serverView) });
+      return;
+    }
+    if (req.method === "DELETE") {
+      const id = String(query.get("id") || "");
+      const before = serverList().length;
+      store.servers = serverList().filter((x) => x.id !== id);
+      if (store.servers.length === before) {
+        sendJsonStatus(res, 404, { ok: false, error: "server not found" });
+        return;
+      }
+      const mode = serverMode();
+      saveStore(); audit("server_delete", id);
+      sendJson(res, { ok: true, deleted: id, mode: mode.mode,
+        manualId: mode.manualId,
+        servers: store.servers.map(serverView) });
+      return;
+    }
+    if (req.method === "POST") {
+      readJsonBody(req, res, 4096, (d) => {
+        if (d.action === "set_mode") {
+          const mode = String(d.mode || "");
+          if (!["auto", "manual", "off"].includes(mode)) {
+            sendJsonStatus(res, 400, { ok: false,
+              error: "mode must be auto, manual or off" });
+            return;
+          }
+          let manualId = serverMode().manualId || "";
+          if (mode === "manual") {
+            const item = serverList().find(
+              (x) => x.id === String(d.id || ""));
+            if (!item || item.enabled === false) {
+              sendJsonStatus(res, 400, { ok: false,
+                error: "manual mode needs an enabled server id" });
+              return;
+            }
+            manualId = item.id;
+          }
+          store.serverMode = { mode, manualId };
+          saveStore(); audit("server_mode", mode + " " + manualId);
+          if (mode === "off") {
+            /* Live notice: jo player game me hai use bata kar
+               connection band — agla boot/connect bhi rukega. */
+            clients.forEach((c) => {
+              send(c, { t: "error", code: "maintenance",
+                msg: "Server is off. Please try again later." });
+              try { c.close(); } catch (e) {}
+            });
+          }
+          sendJson(res, { ok: true, mode, manualId,
+            servers: serverList().map(serverView) });
+          return;
+        }
+        if (d.action === "toggle" || d.action === "disable" ||
+            d.action === "enable") {
+          const item = serverList().find((x) => x.id === String(d.id || ""));
+          if (!item) {
+            sendJsonStatus(res, 404, { ok: false, error: "server not found" });
+            return;
+          }
+          item.enabled = d.action === "enable" ? true
+            : d.action === "disable" ? false : item.enabled === false;
+          const mode = serverMode();
+          saveStore(); audit("server_toggle", item.id + " " + item.enabled);
+          sendJson(res, { ok: true, server: serverView(item),
+            mode: mode.mode, manualId: mode.manualId,
+            servers: serverList().map(serverView) });
+          return;
+        }
+        const name = String(d.name || "").trim().slice(0, 40);
+        const url = cleanServerUrl(d.url);
+        if (!name || !url) {
+          sendJsonStatus(res, 400, { ok: false,
+            error: "name and https URL required" });
+          return;
+        }
+        if (serverList().some((x) => x.url === url)) {
+          sendJsonStatus(res, 409, { ok: false,
+            error: "server already in list" });
+          return;
+        }
+        /* Pehle test, sahi jawab aaye tabhi save. */
+        testServerUrl(url, (okTest) => {
+          if (!okTest && d.force !== true) {
+            sendJsonStatus(res, 422, { ok: false,
+              error: "test failed: server did not answer /health" });
+            return;
+          }
+          const item = { id: crypto.randomBytes(8).toString("hex"),
+            name, url, enabled: true, addedAt: now() };
+          serverList().push(item);
+          saveStore(); audit("server_add", name + " " + url);
+          const mode = serverMode();
+          sendJson(res, { ok: true, tested: okTest,
+            server: serverView(item), mode: mode.mode,
+            manualId: mode.manualId,
+            servers: serverList().map(serverView) });
+        });
+      });
+      return;
+    }
+    sendJsonStatus(res, 405, { ok: false, error: "method not allowed" });
+    return;
+  }
   if (pathname === "/health") {
-    res.writeHead(200, { "Content-Type": "application/json" });
+    /* admin server-list ping is measured client-side against
+       this endpoint: keep it uncached (no false-fast cached
+       reply / stale counts) and expose resource timing
+       cross-origin. Body stays small + synchronous. */
+    res.writeHead(200, { "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+      "Timing-Allow-Origin": "*" });
     res.end(JSON.stringify({
       ok: true, game: "last-zone", role: ROLE, version: VERSION,
       caps: CAPS, rooms: rooms.size, playersOnline: clients.size,
       accounts: Object.keys(store.accounts).length,
+      maintenance: maintenanceOn(),
+      redeemCodes: Array.isArray(store.redeemCodes)
+        ? store.redeemCodes.length : 0,
+      catalogItems: Array.isArray(store.catalogItems)
+        ? store.catalogItems.length : 0,
       persistent: DATA_FILE.indexOf("/data") === 0,
       uptimeSec: Math.round((now() - startedAt) / 1000),
       serverTime: now()
