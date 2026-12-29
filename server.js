@@ -74,7 +74,7 @@ const DATA_FILE = process.env.DATA_FILE ||
     : path.join(__dirname, "data-" + ROLE + ".json"));
 const MAX_ROOM = 4; /* one squad */
 const GRACE_MS = 120000; /* reconnect window mid-match (network drop) */
-const VERSION = "2.10.0";
+const VERSION = "2.10.1";
 const CAPS = ["auth", "cloud", "authdmg", "party", "voice", "google", "reset", "admin", "messages", "worldchat", "redeem", "catalog", "control", "events", "bans", "mailbox", "matchmaking100", "store", "missions", "pass", "leaderboard", "spectate", "avatar", "fcm", "servermode", "passconfig", "gameconfig", "suspend", "gaminguid", "matchmakingpool", "billboard", "adminstats", "lobbymusic", "mailinbox", "frienddm", "giftcoins", "matchhistory", "equippedsync", "tdm4v4", "rankedflag", "anticheat", "zoneauth", "communitychat", "contentupdate"];
 const MODES = ["classic", "quick", "longshot", "tdm"];
 const MAPS = ["last", "desert", "snow", "small", "volcano"];
@@ -473,6 +473,24 @@ function ensureGamingUid(acc) {
     store.players[acc.uid].gaming_uid = acc.gaming_uid;
   saveStore();
   return acc.gaming_uid;
+}
+/* Guest (Firebase anonymous, no server account) ko bhi sequential
+   UID mile (owner phone bug 29 Dec: UID — dikha). Player record
+   par save, index me band, kabhi reuse nahi. */
+function ensureGamingUidForPlayer(uid) {
+  if (!uid) return null;
+  const existing = gamingUidOf(uid);
+  if (existing) return existing;
+  if (!store.players[uid]) store.players[uid] = {};
+  const index = gamingUidIndex();
+  let n = Math.max(GAMING_UID_START,
+    Math.floor(Number(store.gamingUidCounter)) || GAMING_UID_START);
+  while (index[String(n)]) n++;
+  store.players[uid].gaming_uid = String(n);
+  index[String(n)] = uid;
+  store.gamingUidCounter = n + 1;
+  saveStore();
+  return String(n);
 }
 (function migrateGamingUids() {
   const index = gamingUidIndex();
@@ -2817,6 +2835,12 @@ function handleV27(conn, m, room, me) {
       return true;
     }
     case "progress_get": sendProgress(conn); return true;
+    case "uid_get": {
+      const acc2 = conn.account ? store.accounts[conn.account] : null;
+      send(conn, { t: "uid_info", gaming_uid: acc2
+        ? ensureGamingUid(acc2) : ensureGamingUidForPlayer(uid) });
+      return true;
+    }
     case "get_player_profile": {
       const targetName = String(m.target_name || "");
       let targetUid = null;
@@ -3602,7 +3626,7 @@ function handle(conn, m) {
       t: "welcome", playerId: id, name: conn.name, role: ROLE,
       version: VERSION, caps: CAPS, serverTime: now(),
       suspended: false, suspend_until: null, suspend_reason: "",
-      gaming_uid: acc ? ensureGamingUid(acc) : gamingUidOf(id),
+      gaming_uid: acc ? ensureGamingUid(acc) : ensureGamingUidForPlayer(id),
       nickname: acc ? (acc.name || null) : conn.name,
       game_config: publicGameConfig(),
       account: acc ? acc.username : null,
