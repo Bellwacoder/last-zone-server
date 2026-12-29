@@ -26,7 +26,8 @@ const SECTIONS = ["missions", "storeSale", "granitePacks",
   "zone", "airdrop", "bots", "spawns", "loot", "banner",
   "loadingTips", "modes", "welcome", "nameChange",
   "scheduledMails", "features", "vehicleStats", "character",
-  "grenade", "referral", "matchmaking", "spawnIsland", "xpCurve"];
+  "grenade", "referral", "matchmaking", "spawnIsland", "xpCurve",
+  "emoteStore"];
 
 function clone(v) { return JSON.parse(JSON.stringify(v)); }
 
@@ -70,9 +71,9 @@ function defaultGameConfig() {
       { day: 7, coins: 0, granite: 0, item_id: "" }
     ],
     xpCurve: { base: 100, growth: 50, max_level: 100 },
-    matchReward: { win_coins: 0, win_xp: 0, kill_coins: 0,
-      kill_xp: 0, top10_coins: 0, top10_xp: 0,
-      participation_coins: 0, participation_xp: 0 },
+    matchReward: { win_coins: 270, win_xp: 150, kill_coins: 20,
+      kill_xp: 10, top10_coins: 80, top10_xp: 50,
+      participation_coins: 50, participation_xp: 30 },
     rank: { win_points: 0, kill_points: 0, top10_points: 0,
       season_end: null, reset_requested: false },
     weapons: {
@@ -125,6 +126,7 @@ function defaultGameConfig() {
     modes: { classic: true, tdm: true, map_island: true },
     welcome: { coins: 0, granite: 0, item_id: "" },
     nameChange: { price_granite: 499 },
+    emoteStore: { gesture_granite: 299, dance_granite: 499 },
     scheduledMails: [],
     features: { voice: true, squad: true, store: true,
       redeem: true, world_chat: true, missions: true, pass: true },
@@ -272,6 +274,7 @@ const FLAT_SPECS = {
   modes: { classic: ["bool"], tdm: ["bool"], map_island: ["bool"] },
   welcome: { coins: COINS, granite: GRANITE, item_id: ["itemid"] },
   nameChange: { price_granite: COINS },
+  emoteStore: { gesture_granite: COINS, dance_granite: COINS },
   features: { voice: ["bool"], squad: ["bool"], store: ["bool"],
     redeem: ["bool"], world_chat: ["bool"], missions: ["bool"],
     pass: ["bool"] },

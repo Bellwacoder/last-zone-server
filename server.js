@@ -74,7 +74,7 @@ const DATA_FILE = process.env.DATA_FILE ||
     : path.join(__dirname, "data-" + ROLE + ".json"));
 const MAX_ROOM = 4; /* one squad */
 const GRACE_MS = 120000; /* reconnect window mid-match (network drop) */
-const VERSION = "2.10.1";
+const VERSION = "2.11.0";
 const CAPS = ["auth", "cloud", "authdmg", "party", "voice", "google", "reset", "admin", "messages", "worldchat", "redeem", "catalog", "control", "events", "bans", "mailbox", "matchmaking100", "store", "missions", "pass", "leaderboard", "spectate", "avatar", "fcm", "servermode", "passconfig", "gameconfig", "suspend", "gaminguid", "matchmakingpool", "billboard", "adminstats", "lobbymusic", "mailinbox", "frienddm", "giftcoins", "matchhistory", "equippedsync", "tdm4v4", "rankedflag", "anticheat", "zoneauth", "communitychat", "contentupdate"];
 const MODES = ["classic", "quick", "longshot", "tdm"];
 const MAPS = ["last", "desert", "snow", "small", "volcano"];
@@ -1898,6 +1898,44 @@ for (const [section, items] of [
     if (!BUILTIN_PASS_ITEMS[id])
       BUILTIN_PASS_ITEMS[id] = { name, section };
 }
+/* Levan emotes Store (owner 29 Dec 2026): saare emote/gesture +
+   dance Store me purchasable (GRANITE, price high; Admin
+   game-config emoteStore se edit). Kharidne par owned section
+   character_emotes, phir game Emotes section me equip max 6.
+   Admin catalog me wahi id ho to admin wala item jeetega. */
+const EMOTE_GESTURES = ["clapping", "cheering", "victory", "waving",
+  "two_hand_wave", "salute", "formal_bow", "thumbs_up", "laughing",
+  "excited", "blow_a_kiss", "thankful", "shrugging", "head_nod_yes",
+  "acknowledging", "pointing_forward", "angry_gesture", "yelling",
+  "roar", "flexing_muscles", "taunt", "dismissing_gesture",
+  "defeated", "crying"];
+const EMOTE_DANCES = ["belly_dance", "belly_dance_groove",
+  "hip_hop_slide", "hip_hop_side_step", "salsa_dance", "samba_dance",
+  "rumba_dance", "swing_dance", "house_dance", "jazz_dance",
+  "robot_dance", "twist_dance", "macarena_dance", "ymca_dance",
+  "gangnam_style", "chicken_dance", "running_man", "silly_dance",
+  "thriller_part_1", "thriller_part_2", "breakdance_uprock",
+  "breakdance_footwork", "breakdance_flair", "northern_soul_spin"];
+function emoteStoreItems() {
+  const cfg = (gameConfig() || {}).emoteStore || {};
+  const gp = Number.isFinite(cfg.gesture_granite)
+    ? cfg.gesture_granite : 299;
+  const dp = Number.isFinite(cfg.dance_granite)
+    ? cfg.dance_granite : 499;
+  const mk = (clip, price) => ({ id: "emote_" + clip, type: "emote",
+    name: clip.replace(/_/g, " ").toUpperCase(), anim: clip,
+    section: "character_emotes", currency: "sCoins", price,
+    rarity: "", iconUrl: "", modelUrl: "", active: true });
+  return [...EMOTE_GESTURES.map((c) => mk(c, gp)),
+    ...EMOTE_DANCES.map((c) => mk(c, dp))];
+}
+function catalogWithEmotes() {
+  const admin = (Array.isArray(store.catalogItems)
+    ? store.catalogItems : []).filter((it) => it && it.active !== false);
+  const have = new Set(admin.map((it) => String(it.id)));
+  return [...admin,
+    ...emoteStoreItems().filter((it) => !have.has(it.id))];
+}
 function knownPassItems() {
   const out = {};
   for (const id of Object.keys(BUILTIN_PASS_ITEMS))
@@ -3038,7 +3076,7 @@ function handleV27(conn, m, room, me) {
         send(conn, { t: "buy_result", ok: false, msg: "STORE IS OFF" });
         return true;
       }
-      const item = (store.catalogItems || []).find((it) =>
+      const item = catalogWithEmotes().find((it) =>
         it && it.id === String(m.itemId || "") && it.active !== false);
       if (!item) {
         send(conn, { t: "buy_result", ok: false, msg: "ITEM NOT FOUND" });
@@ -3072,6 +3110,7 @@ function handleV27(conn, m, room, me) {
       if (!o[section].some((x) => x && x.id === item.id))
         o[section].push({ id: item.id, name: item.name,
           category: item.type, rarity: item.rarity,
+          anim: item.anim || "",
           iconUrl: item.iconUrl || "", modelUrl: item.modelUrl || "" });
       saveStore();
       send(conn, { t: "buy_result", ok: true, itemId: item.id,
@@ -6615,9 +6654,7 @@ const server = http.createServer((req, res) => {
   }
   if (pathname === "/items" && req.method === "GET") {
     /* public: game syncs the owner-added catalog on open */
-    const items = (Array.isArray(store.catalogItems)
-      ? store.catalogItems : [])
-      .filter((it) => it && it.active !== false).map(itemView);
+    const items = catalogWithEmotes().map(itemView);
     sendJson(res, { ok: true, version: VERSION, serverTime: now(),
       count: items.length, items });
     return;
@@ -8031,4 +8068,13 @@ server.listen(PORT, HOST, () => {
     " accounts " + Object.keys(store.accounts).length +
     " playersEver " + Object.keys(store.players).length);
   console.log(`LAST ZONE ${ROLE} server on ws://${HOST}:${PORT}  health http://${HOST}:${PORT}/health`);
+  /* Admin writes (suspend/ban/messages/...) need ADMIN_TOKEN env on
+     the host; without it every admin write returns 503. Warn loudly
+     at boot (never print the value) so host logs show the cause. */
+  if (!process.env.ADMIN_TOKEN)
+    console.log("WARNING: ADMIN_TOKEN env is NOT set — all admin " +
+      "write actions (suspend/ban/messages/...) will fail with 503. " +
+      "Set ADMIN_TOKEN in the host variables (Railway: service -> " +
+      "Variables) to the same token saved in the GRENYTE Admin app, " +
+      "then redeploy/restart.");
 });
