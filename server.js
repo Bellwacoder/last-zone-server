@@ -64,6 +64,8 @@ const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const GameConfig = require("./game_config.js");
+const RankSystem = require("./rank_system.js");
+const Fcm = require("./fcm.js");
 
 const PORT = parseInt(process.env.PORT || "8787", 10);
 const HOST = process.env.HOST || "0.0.0.0";
@@ -74,8 +76,24 @@ const DATA_FILE = process.env.DATA_FILE ||
     : path.join(__dirname, "data-" + ROLE + ".json"));
 const MAX_ROOM = 4; /* one squad */
 const GRACE_MS = 120000; /* reconnect window mid-match (network drop) */
-const VERSION = "2.11.0";
-const CAPS = ["auth", "cloud", "authdmg", "party", "voice", "google", "reset", "admin", "messages", "worldchat", "redeem", "catalog", "control", "events", "bans", "mailbox", "matchmaking100", "store", "missions", "pass", "leaderboard", "spectate", "avatar", "fcm", "servermode", "passconfig", "gameconfig", "suspend", "gaminguid", "matchmakingpool", "billboard", "adminstats", "lobbymusic", "mailinbox", "frienddm", "giftcoins", "matchhistory", "equippedsync", "tdm4v4", "rankedflag", "anticheat", "zoneauth", "communitychat", "contentupdate"];
+const VERSION = "2.16.0";
+/* Knockdown bleed-out (owner 30 Dec 2026): PUBG Mobile rate —
+   1st knock 120s, 2nd 77s, 3rd 50s, 4th 35s, 5th+ 21s.
+   Client knock_bleed.gd me wahi table hai; bleed = bacha samay
+   (second), client use laal bar 0..100 me badalta hai. */
+const KNOCK_BLEED_SECONDS = [120, 77, 50, 35, 21];
+function knockBleedSeconds(count) {
+  const i = Math.max(0, Math.min(KNOCK_BLEED_SECONDS.length - 1,
+    (count | 0) - 1));
+  return KNOCK_BLEED_SECONDS[i];
+}
+function startKnock(e) {
+  e.knocked = true;
+  e.knockCount = (e.knockCount | 0) + 1;
+  e.bleed = knockBleedSeconds(e.knockCount);
+}
+const CAPS = ["auth", "cloud", "authdmg", "party", "voice", "google", "reset", "admin", "messages", "worldchat", "redeem", "catalog", "control", "events", "bans", "mailbox", "matchmaking100", "store", "missions", "pass", "leaderboard", "spectate", "avatar", "fcm", "servermode", "passconfig", "gameconfig", "suspend", "gaminguid", "matchmakingpool", "billboard", "adminstats", "lobbymusic", "mailinbox", "frienddm", "giftcoins", "matchhistory", "equippedsync", "tdm4v4", "rankedflag", "anticheat", "zoneauth", "communitychat", "contentupdate", "matchsim",
+  "earlyleaver", "merit", "rejoinpopup", "fcmpush", "sociallinks", "rejoinleaderboard", "ranksystem", "rankrewards"];
 const MODES = ["classic", "quick", "longshot", "tdm"];
 const MAPS = ["last", "desert", "snow", "small", "volcano"];
 const SESSION_MS = 180 * 24 * 3600 * 1000;
@@ -620,6 +638,7 @@ function roomView(room) {
     tdmScore: room.tdmScore || { blue: 0, red: 0 },
     tdmTarget: TDM_TARGET, tdmTimeLeft: tdmTimeLeft(room), started: room.started,
     seed: room.seed, startAt: room.startAt, serverTime: now(),
+    aliveTotal: aliveTotal(room), botsAlive: botsAlive(room),
     players: [...room.players.values()].map((p) => ({
       id: p.id, name: p.name, ready: p.ready, alive: p.alive,
       hp: Math.round(p.hp), knocked: !!p.knocked,
@@ -717,7 +736,8 @@ function zoneStateAt(room, at) {
     (Number(gc.time_scale) > 0 ? Number(gc.time_scale) : 1);
   const dmgScale = Number(gc.damage_scale) > 0
     ? Number(gc.damage_scale) : 1;
-  let elapsed = ((at || now()) - room.zoneStartAt) / 1000;
+  let elapsed = ((at || now()) - room.zoneStartAt) / 1000 *
+    (room.simSpeed || 1);
   const steps = zonePlan(room);
   if (elapsed < 0) {
     const st = steps[0];
@@ -752,16 +772,696 @@ function zoneStateAt(room, at) {
     mode: "done", t: 0, dps: ZONE_DAMAGE[7] * dmgScale };
 }
 function broadcastZone(room) {
+  ensureRoomBots(room);
   const z = zoneStateAt(room);
   if (z) broadcastRoom(room, { t: "zone", zone: z,
-    serverTime: now(), phase: room.phase });
+    serverTime: now(), phase: room.phase,
+    aliveTotal: aliveTotal(room),
+    botsAlive: botsAlive(room) });
 }
+/* ---------- early leaver penalty + server match sim ----------
+   Owner 30 Dec 2026: (1) match server par chalta rahega chahe
+   owner minimize/left kar de, jab tak koi jeet na jaye — zone
+   shrink, bots aapas me ladte rahein, alive ghatta rahe,
+   aakhir me winner bane aur result record ho. Wapas aane par
+   wahi haalat mile, match khatm ho gaya ho to result dikhe.
+   (2) Beech match chhodne par early leaver mark, merit kata,
+   ranked points kate, statistics par asar, baar-baar par
+   ranked cooldown (PUBG/Free Fire jaisa). Spawn island/plane
+   se pehle chhodne par penalty nahi.
+   Bots phone par bhi chalte hain (visual/local), par server
+   par ye abstract simulation asal hai: alive count, placement,
+   winner aur result ka faisla yahi se hota hai. Character
+   minimize/disconnect par match me khada rehta hai, zone/bot
+   damage lag sakta hai jaise asal online game me. */
+function leavePenaltyCfg() {
+  const d = { merit_max: 100, merit_deduct: 5,
+    ranked_points_deduct: 25, reward_scale_percent: 50,
+    strike_window_hours: 24, cooldown_2nd_min: 10,
+    cooldown_3rd_min: 30, cooldown_max_min: 120 };
+  const c = (gameConfig() || {}).leavePenalty || {};
+  for (const k of Object.keys(d))
+    if (Number.isFinite(Number(c[k]))) d[k] = Number(c[k]);
+  return d;
+}
+function leaveCooldownMin(strikes, cfg) {
+  if (strikes <= 1) return 0;
+  if (strikes === 2) return cfg.cooldown_2nd_min;
+  return Math.min(cfg.cooldown_3rd_min *
+    (1 << Math.min(strikes - 3, 4)), cfg.cooldown_max_min);
+}
+/* Merit kata + strike + ranked cooldown. Ek match me ek hi
+   baar (caller p.penaltyApplied guard rakhta hai). */
+function applyEarlyLeavePenalty(uid, ranked) {
+  const cfg = leavePenaltyCfg();
+  const st = statsOf(uid);
+  const t = now();
+  const windowMs = cfg.strike_window_hours * 3600000;
+  st.leaveStrikes = (st.leaveStrikes || [])
+    .filter((x) => t - x < windowMs);
+  st.leaveStrikes.push(t);
+  st.earlyLeaves = (st.earlyLeaves || 0) + 1;
+  const meritBefore = st.merit;
+  st.merit = Math.max(0, Math.min(cfg.merit_max,
+    st.merit - cfg.merit_deduct));
+  const strikes = st.leaveStrikes.length;
+  const cooldownMin = leaveCooldownMin(strikes, cfg);
+  if (cooldownMin > 0)
+    st.rankedBanUntil = Math.max(st.rankedBanUntil || 0,
+      t + cooldownMin * 60000);
+  saveStore();
+  adminLog("info", "early leaver uid " + uid + " merit " +
+    meritBefore + "->" + st.merit + " strikes " + strikes +
+    " cooldownMin " + cooldownMin + " ranked " + !!ranked);
+  return { meritBefore, meritAfter: st.merit,
+    meritDeduct: cfg.merit_deduct, strikes, cooldownMin,
+    rankedBanUntil: st.rankedBanUntil || 0,
+    rankDeduct: ranked ? cfg.ranked_points_deduct : 0 };
+}
+const BOT_FIRST_NAMES = ["Liam", "Noah", "Oliver", "Elijah",
+  "James", "William", "Benjamin", "Lucas", "Henry", "Alexander",
+  "Mason", "Michael", "Ethan", "Daniel", "Jacob", "Logan",
+  "Emma", "Olivia", "Ava", "Sophia", "Isabella", "Mia",
+  "Evelyn", "Harper", "Camila", "Gianna", "Abigail", "Luna",
+  "Felix", "Hugo", "Oscar", "Victor", "Marco", "Diego",
+  "Kenji", "Hiro", "Yuki", "Sora", "Ren", "Kaito",
+  "Carlos", "Miguel", "Rafael", "Stefan", "Lukas", "Tobias"];
+function simSpeed() {
+  /* Sirf local test ke liye env; production me 1 (asal samay).
+     MATCH_SIM_SPEED=60 matlab match ghadi 60x tez — test me
+     winner tak ka safar minute me dikh jata hai. */
+  const v = Number(process.env.MATCH_SIM_SPEED || 1);
+  return Number.isFinite(v) && v >= 1 ? Math.min(v, 300) : 1;
+}
+function botsAlive(room) {
+  if (!room || !room.bots) return 0;
+  let n = 0;
+  for (const b of room.bots) if (b.alive) n++;
+  return n;
+}
+function aliveTotal(room) {
+  return roomAlive(room) + botsAlive(room);
+}
+function squadKeyOf(room, squad, team) {
+  return room.mode === "tdm" ? String(team || "blue")
+    : "squad" + (squad || 0);
+}
+function aliveSquadKeys(room) {
+  const set = new Set();
+  room.players.forEach((p) => {
+    if (p.alive) set.add(squadKeyOf(room, p.squad, p.team));
+  });
+  if (room.bots) for (const b of room.bots)
+    if (b.alive) set.add(squadKeyOf(room, b.squad, b.team));
+  return set;
+}
+/* Matchmaking room ke bots server par banao (party/custom room
+   me purana vyavhaar: server bots nahi, winner real player se).
+   Bot squad bharte hain: kul capacity, har squad 4. */
+function ensureRoomBots(room) {
+  if (!room || !room.started || room.bots) return;
+  if (room.kind !== "match") { room.bots = []; return; }
+  room.simSpeed = simSpeed();
+  const cap = modeCapacity(room.mode);
+  const realCount = Math.max(room.startedWith || 0,
+    room.players.size);
+  const botCount = Math.max(0, cap - realCount);
+  let a = ((room.seed || 1) ^ 0x9e3779b9) >>> 0;
+  const rnd = () => {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  room.simRnd = rnd;
+  const squadFill = {};
+  room.players.forEach((p) => {
+    const k = squadKeyOf(room, p.squad, p.team);
+    squadFill[k] = (squadFill[k] || 0) + 1;
+  });
+  const squadCount = room.mode === "tdm" ? 2
+    : Math.ceil(cap / 4);
+  room.bots = [];
+  for (let i = 0; i < botCount; i++) {
+    let squad = 0, team = "blue";
+    for (let sq = 0; sq < squadCount; sq++) {
+      const k = room.mode === "tdm"
+        ? (sq === 0 ? "blue" : "red") : "squad" + sq;
+      if ((squadFill[k] || 0) < 4) {
+        squad = sq;
+        team = room.mode === "tdm" ? k : "squad" + sq;
+        squadFill[k] = (squadFill[k] || 0) + 1;
+        break;
+      }
+      squad = sq;
+      team = room.mode === "tdm"
+        ? (sq === 0 ? "blue" : "red") : "squad" + sq;
+    }
+    room.bots.push({
+      id: "bot_" + room.code + "_" + i,
+      name: BOT_FIRST_NAMES[Math.floor(rnd() *
+        BOT_FIRST_NAMES.length)] +
+        (1 + Math.floor(rnd() * 9999)),
+      squad, team, alive: true, knocked: false, bleed: 0, knockCount: 0,
+      hp: 200, kills: 0, deaths: 0, damageDealt: 0, skill: 0.55 + rnd() * 0.45,
+      x: -1400 + rnd() * 2800, z: -1280 + rnd() * 2560,
+      tx: 0, tz: 0, hasTarget: false, reviveT: 0,
+      placement: null });
+  }
+  adminLog("info", "room " + room.code + " server bots " +
+    botCount + " simSpeed " + room.simSpeed);
+}
+/* Late join: asli player aaya to ek zinda bot hatao, kul
+   capacity hi rahegi. */
+function removeOneBotForLateJoin(room) {
+  ensureRoomBots(room);
+  if (!room.bots) return;
+  const b = room.bots.find((x) => x.alive);
+  if (b) { b.alive = false; b.knocked = false;
+    b.placement = aliveTotal(room) + 1; }
+}
+function botTeammatesUp(room, bot) {
+  let n = 0;
+  room.players.forEach((p) => {
+    if (p.alive && !p.knocked &&
+        squadKeyOf(room, p.squad, p.team) ===
+        squadKeyOf(room, bot.squad, bot.team)) n++;
+  });
+  for (const o of room.bots || [])
+    if (o !== bot && o.alive && !o.knocked &&
+        squadKeyOf(room, o.squad, o.team) ===
+        squadKeyOf(room, bot.squad, bot.team)) n++;
+  return n;
+}
+function killBot(room, bot, killerName, cause) {
+  if (!bot.alive) return;
+  bot.placement = aliveTotal(room);
+  bot.deaths = (bot.deaths || 0) + 1;
+  bot.alive = false;
+  bot.knocked = false;
+  bot.hp = 0;
+  broadcastRoom(room, { t: "bot_died", name: bot.name,
+    killerName: killerName || "ZONE", cause: cause || "shot",
+    aliveTotal: aliveTotal(room), botsAlive: botsAlive(room),
+    serverTime: now() });
+  checkMatchWinner(room);
+}
+function damageBotSim(room, bot, dmg, killerName, cause) {
+  if (!bot.alive || matchCelebrating(room)) return;
+  if (bot.knocked) {
+    /* Finishing chot: laal bar ka utna hi hissa kate jitna
+       client par kat-ta hai (dmg/100 hissa). */
+    bot.bleed = Math.max(0, bot.bleed -
+      dmg / 100 * knockBleedSeconds(bot.knockCount));
+    if (bot.bleed <= 0) killBot(room, bot, killerName, cause);
+    return;
+  }
+  bot.hp -= dmg;
+  if (bot.hp <= 0) {
+    if (room.mode !== "tdm" && botTeammatesUp(room, bot) > 0) {
+      startKnock(bot);
+      bot.hp = 1;
+      bot.reviveT = 0;
+    } else killBot(room, bot, killerName, cause);
+  }
+}
+/* Winner: aakhri zinda squad. Result har asli player ka
+   record, offline/background wale ka pending result save —
+   wapas aane par use wahi dikhega. */
+function checkMatchWinner(room) {
+  if (!room || !room.started || room.mode === "tdm" ||
+      room.phase === "finished" || room.winnerId ||
+      room.winnerSquad) return false;
+  if (room.phase === "spawn_island") return false;
+  const squads = aliveSquadKeys(room);
+  if (squads.size !== 1) return false;
+  const winnerSquad = [...squads][0];
+  room.winnerSquad = winnerSquad;
+  room.phase = "finished";
+  room.finishedAt = now();
+  let winnerReal = null;
+  room.players.forEach((p) => {
+    if (squadKeyOf(room, p.squad, p.team) === winnerSquad) {
+      /* Spectate (owner 30 Dec): squad jeete to mara hua
+         squad member bhi #1 (early leaver ko recordMatchResult
+         khud >=2 kar deta hai, use jeet nahi milegi). */
+      if (!p.earlyLeaver) p.placement = 1;
+      if (p.alive && !winnerReal) winnerReal = p;
+    }
+  });
+  if (winnerReal) room.winnerId = winnerReal.id;
+  const winnerBot = (room.bots || []).find((b) => b.alive &&
+    squadKeyOf(room, b.squad, b.team) === winnerSquad);
+  room.winnerName = winnerReal ? winnerReal.name
+    : (winnerBot ? winnerBot.name : winnerSquad);
+  broadcastRoom(room, { t: "winner", mode: room.mode,
+    ranked: !!room.ranked,
+    id: winnerReal ? winnerReal.id : null,
+    name: room.winnerName, squad: winnerSquad,
+    kills: winnerReal ? (winnerReal.kills || 0)
+      : (winnerBot ? winnerBot.kills : 0),
+    placement: 1, alive: aliveTotal(room),
+    aliveTotal: aliveTotal(room), serverTime: now() });
+  broadcastRoom(room, roomView(room));
+  room.players.forEach((p) => {
+    const placement = p.placement ||
+      (p.alive ? 1 : aliveTotal(room) + 1);
+    recordMatchResult(room, p, { placement });
+    /* pehle record hue result me winner ka naam bhar do */
+    const pend = (store.pendingResults || {})[p.id];
+    if (pend && pend.code === room.code)
+      pend.winnerName = room.winnerName;
+    if (p.recordedResult)
+      p.recordedResult.winnerName = room.winnerName;
+  });
+  saveStore();
+  adminLog("info", "room " + room.code + " MATCH FINISHED " +
+    "winnerSquad " + winnerSquad + " winner " +
+    room.winnerName + " aliveTotal " + aliveTotal(room));
+  return true;
+}
+/* Match result ek hi baar record (claims key). Client baad me
+   zyada kills/damage bheje to delta jud jayega (mergeMatch-
+   ResultDelta), reward/rank dobara nahi milega. Early leaver:
+   loss pakka, win/top10 nahi, coin/XP participation ka hissa,
+   ranked points kate, merit kata — chahe squad jeet jaye. */
+function recordMatchResult(room, p, opts) {
+  opts = opts || {};
+  const uid = p.id;
+  const code = room.code;
+  const key = uid + "|result|" + code;
+  if (store.claims[key]) return null;
+  store.claims[key] = now();
+  const earlyLeaver = !!(opts.earlyLeaver || p.earlyLeaver);
+  const cap = modeCapacity(room.mode);
+  let placement = Math.max(1, Math.min(cap,
+    Math.round(opts.placement || p.placement || cap)));
+  if (earlyLeaver) placement = Math.max(2, placement);
+  p.placement = placement;
+  const kills = Math.max(0, Math.min(cap,
+    Math.max(p.kills || 0, opts.kills || 0)));
+  const damage = Math.max(0, Math.min(20000,
+    Math.max(Math.round(p.damageDealt || 0),
+      Math.round(opts.damage || 0))));
+  const headshots = Math.max(0, Math.min(kills,
+    opts.headshots || 0));
+  const revives = Math.max(0, Math.min(20, opts.revives || 0));
+  const rifleKills = Math.max(0, Math.min(kills,
+    opts.rifleKills || 0));
+  const survive = Math.max(0, Math.min(40,
+    opts.surviveMin !== undefined ? opts.surviveMin
+      : (now() - (room.startedAt || now())) / 60000 *
+        (room.simSpeed || 1)));
+  const st = statsOf(uid);
+  st.kills += kills;
+  st.damage += damage;
+  st.headshots += headshots;
+  st.revives += revives;
+  st.rifleKills += rifleKills;
+  st.surviveMin += survive;
+  const won = placement === 1 && !earlyLeaver;
+  if (won) st.wins++;
+  if (placement <= 10 && !earlyLeaver) st.top10++;
+  if ((earlyLeaver || !p.alive) && !p.deathCounted) {
+    st.deaths++;
+    p.deathCounted = true;
+  }
+  const gc = gameConfig();
+  const lp = leavePenaltyCfg();
+  /* Rank points (owner 31 Dec 2026): sirf Ranked Classic me
+     placement + kills se badhte/ghat-te hain (rank_system.js,
+     client GameConfig.rank_points_for wahi hisaab). Total 0
+     se neeche nahi — kata delta asal utna hi record hoga.
+     Rank Rookie I .. Legend III -> CLIFF KING points se. */
+  let rankPts = 0;
+  if (room.ranked) {
+    rankPts = earlyLeaver ? -lp.ranked_points_deduct
+      : RankSystem.rankPointsFor(gc.rank, kills, placement);
+  }
+  const rankBefore = Math.max(0, st.rankPoints || 0);
+  st.rankPoints = Math.max(0, rankBefore + rankPts);
+  rankPts = st.rankPoints - rankBefore;
+  if (!(st.rankPeak >= st.rankPoints)) st.rankPeak = st.rankPoints;
+  bumpPeriod(uid, "kills", kills);
+  bumpPeriod(uid, "damage", damage);
+  bumpPeriod(uid, "survive", Math.round(survive));
+  if (won) bumpPeriod(uid, "wins", 1);
+  if (placement <= 10 && !earlyLeaver) bumpPeriod(uid, "top10", 1);
+  bumpPeriod(uid, "revives", revives);
+  bumpPeriod(uid, "headshots", headshots);
+  bumpPeriod(uid, "rifleKills", rifleKills);
+  const mr = gc.matchReward;
+  const mult = gameControl().rewards || {};
+  const coinMult = Number.isFinite(Number(mult.coinMultiplier))
+    ? Number(mult.coinMultiplier) : 1;
+  const xpMult = Number.isFinite(Number(mult.xpMultiplier))
+    ? Number(mult.xpMultiplier) : 1;
+  let rewardCoins, rewardXp;
+  if (earlyLeaver) {
+    const scale = lp.reward_scale_percent / 100;
+    rewardCoins = Math.round(mr.participation_coins * scale *
+      coinMult);
+    rewardXp = Math.round(mr.participation_xp * scale * xpMult);
+  } else {
+    rewardCoins = Math.round((mr.participation_coins +
+      kills * mr.kill_coins +
+      (placement === 1 ? mr.win_coins
+        : placement <= 10 ? mr.top10_coins : 0)) * coinMult);
+    rewardXp = Math.round((mr.participation_xp +
+      kills * mr.kill_xp +
+      (placement === 1 ? mr.win_xp
+        : placement <= 10 ? mr.top10_xp : 0)) * xpMult);
+  }
+  grantReward(uid, { coins: rewardCoins, xp: rewardXp });
+  const pass = passStateOf(uid);
+  pass.sp += 100 + kills * 10;
+  pass.level = Math.min(passConfig().levels,
+    Math.floor(pass.sp / 1000) + 1);
+  let penalty = null;
+  if (earlyLeaver && !p.penaltyApplied) {
+    p.penaltyApplied = true;
+    penalty = applyEarlyLeavePenalty(uid, !!room.ranked);
+  }
+  v27Store();
+  if (!Array.isArray(store.matchHistory[uid]))
+    store.matchHistory[uid] = [];
+  store.matchHistory[uid].unshift({
+    placement, kills, damage, mode: room.mode,
+    rank_points: rankPts, early_leaver: earlyLeaver,
+    code, at: Math.floor(now() / 1000) });
+  store.matchHistory[uid] = store.matchHistory[uid].slice(0, 30);
+  const result = { code, mode: room.mode,
+    ranked: !!room.ranked, placement, won, earlyLeaver,
+    kills, damage, rankPoints: rankPts,
+    rank_points_total: st.rankPoints,
+    rank: RankSystem.rankInfo(st.rankPoints).name,
+    rewardCoins, rewardXp,
+    merit: st.merit, earlyLeaves: st.earlyLeaves,
+    rankedBanUntil: st.rankedBanUntil || 0,
+    cooldownMin: penalty ? penalty.cooldownMin : 0,
+    killerName: p.lastAttackerName || "",
+    winnerName: room.winnerName || null,
+    at: Math.floor(now() / 1000) };
+  p.recordedResult = result;
+  /* Wapas aane par result dikhe: pending save (online wala
+     match_result_ok se bhi pa lega, pending ek baar jayega). */
+  v27Store();
+  store.pendingResults[uid] = result;
+  saveStore();
+  adminLog("info", "result recorded room " + code + " uid " +
+    uid + " placement " + placement + " kills " + kills +
+    " earlyLeaver " + earlyLeaver + " rankPts " + rankPts);
+  return result;
+}
+/* Server pehle record kar chuka, client baad me asal kills/
+   damage bheje (bot kills server ko nahi pata): sirf delta
+   jodo, reward/rank/merit dobara nahi. */
+function mergeMatchResultDelta(room, p, m) {
+  const uid = p.id;
+  const st = statsOf(uid);
+  const hist = ((store.matchHistory || {})[uid] || [])
+    .find((h) => h.code === room.code);
+  if (!hist) return null;
+  const cap = modeCapacity(room.mode);
+  const kills = Math.max(0, Math.min(cap, m.kills | 0));
+  const damage = Math.max(0, Math.min(20000,
+    Math.round(Number(m.damage) || 0)));
+  const dk = Math.max(0, kills - (hist.kills || 0));
+  const dd = Math.max(0, damage - (hist.damage || 0));
+  if (dk > 0 || dd > 0) {
+    st.kills += dk;
+    st.damage += dd;
+    bumpPeriod(uid, "kills", dk);
+    bumpPeriod(uid, "damage", dd);
+    hist.kills += dk;
+    hist.damage += dd;
+    saveStore();
+  }
+  return { placement: hist.placement, kills: hist.kills,
+    damage: hist.damage, rankPoints: hist.rank_points,
+    earlyLeaver: !!hist.early_leaver };
+}
+/* Ek sim tick (500ms asal, test me simSpeed guna). Zone
+   wall-clock se hai; bots harkat/ladai/zone damage/bleed/
+   revive; AFK (background/offline) asli player ko zone/bot
+   damage; foreground online player ka damage uska phone
+   report karta hai (double nahi). */
+function tickMatchSim(room, dtReal) {
+  if (!room || !room.started || room.phase === "finished")
+    return;
+  ensureRoomBots(room);
+  const total = dtReal * (room.simSpeed || 1);
+  const steps = Math.max(1, Math.ceil(total / 2));
+  for (let i = 0; i < steps; i++) {
+    if (room.phase === "finished") break;
+    tickMatchSimStep(room, total / steps);
+  }
+}
+function tickMatchSimStep(room, dt) {
+  if (!room || !room.started || room.phase === "finished")
+    return;
+  const rnd = room.simRnd || Math.random;
+  /* TDM sim bot ginati par nahi rukega: saare asli player
+     hon aur sab background, tab bhi score/timer aage. */
+  if (room.mode === "tdm") { tickTdmSim(room, dt, rnd); return; }
+  if (!room.bots || room.bots.length === 0) return;
+  if (room.phase === "spawn_island") return;
+  const z = zoneStateAt(room);
+  const combatAt = (room.zoneStartAt || 0) +
+    20000 / (room.simSpeed || 1);
+  const combat = now() >= combatAt;
+  /* harkat: zone ki taraf / zone ke andar wander */
+  for (const b of room.bots) {
+    if (!b.alive || b.knocked) continue;
+    let gx = b.tx, gz = b.tz;
+    if (z) {
+      const farNext = Math.hypot(b.x - z.tx, b.z - z.tz) - z.tr;
+      const outside = Math.hypot(b.x - z.x, b.z - z.z) > z.r;
+      if (outside || farNext > 60) {
+        const ang = rnd() * Math.PI * 2;
+        const rr = Math.sqrt(rnd()) * Math.max(8, z.tr * 0.75);
+        gx = z.tx + Math.cos(ang) * rr;
+        gz = z.tz + Math.sin(ang) * rr;
+        b.tx = gx; b.tz = gz; b.hasTarget = true;
+      }
+    }
+    if (!b.hasTarget ||
+        Math.hypot(gx - b.x, gz - b.z) < 5) {
+      if (z) {
+        const ang = rnd() * Math.PI * 2;
+        const rr = Math.sqrt(rnd()) *
+          Math.max(8, z.tr * 0.8);
+        b.tx = z.tx + Math.cos(ang) * rr;
+        b.tz = z.tz + Math.sin(ang) * rr;
+      } else {
+        b.tx = -1200 + rnd() * 2400;
+        b.tz = -1100 + rnd() * 2200;
+      }
+      b.hasTarget = true;
+      gx = b.tx; gz = b.tz;
+    }
+    const dx = gx - b.x, dz = gz - b.z;
+    const dist = Math.hypot(dx, dz);
+    if (dist > 1) {
+      const step = Math.min(dist, 5.4 * dt);
+      b.x += dx / dist * step;
+      b.z += dz / dist * step;
+    }
+  }
+  /* zone damage: bots + AFK asli player (TEST me bot ko
+     zone damage bhi nahi — woh sirf ghumta rahega) */
+  if (z && combat) {
+    for (const b of botTestMode() ? [] : room.bots) {
+      if (!b.alive) continue;
+      if (Math.hypot(b.x - z.x, b.z - z.z) > z.r)
+        damageBotSim(room, b, z.dps * dt, "ZONE", "zone");
+    }
+    room.players.forEach((p) => {
+      if (!p.alive || !p.hasPos) return;
+      const afk = p.background || !clients.has(p.id);
+      if (!afk) return;
+      if (Math.hypot(p.x - z.x, p.z - z.z) > z.r) {
+        p.lastAttackerName = "ZONE";
+        applyDamage(room, p, z.dps * dt, null, "zone", "",
+          false, { x: p.x, z: p.z });
+      }
+    });
+  }
+  /* knocked bot bleed/revive */
+  for (const b of room.bots) {
+    if (!b.alive || !b.knocked) continue;
+    const mates = botTeammatesUp(room, b);
+    /* Dushman paas ho to revive channel nahi chalega (asal
+       game me reviver ko goli padti hai) — warna aakhri
+       circle me revive cycle match lamba kar deta tha. */
+    let enemyNear = false;
+    for (const o of room.bots) {
+      if (!o.alive || o.knocked) continue;
+      if (squadKeyOf(room, o.squad, o.team) ===
+          squadKeyOf(room, b.squad, b.team)) continue;
+      if (Math.hypot(o.x - b.x, o.z - b.z) < 50) {
+        enemyNear = true; break;
+      }
+    }
+    if (mates > 0 && !enemyNear) {
+      b.reviveT += dt;
+      if (b.reviveT >= 5) {
+        b.knocked = false;
+        b.hp = 50;
+        b.bleed = 0;
+        b.reviveT = 0;
+        continue;
+      }
+    }
+    b.bleed -= dt * 1.0;
+    if (b.bleed <= 0) killBot(room, b, "BLEED OUT", "bleed");
+  }
+  /* aapas ki ladai + AFK player par goli (TEST me band) */
+  if (combat && !botTestMode()) {
+    const dmgIn = new Map();
+    for (const b of room.bots) {
+      if (!b.alive || b.knocked) continue;
+      let best = null, bestD = 90;
+      for (const o of room.bots) {
+        if (o === b || !o.alive) continue;
+        if (squadKeyOf(room, o.squad, o.team) ===
+            squadKeyOf(room, b.squad, b.team)) continue;
+        const d = Math.hypot(o.x - b.x, o.z - b.z);
+        if (d < bestD) { bestD = d; best = o; }
+      }
+      if (best) {
+        /* bot goli aadhi (31 Dec 2026): rate bhi aadha */
+        const rate = (3.5 - 2 * Math.min(1, bestD / 90)) * b.skill;
+        const cur = dmgIn.get(best) ||
+          { amount: 0, attacker: b };
+        cur.amount += rate * dt;
+        dmgIn.set(best, cur);
+      }
+      room.players.forEach((p) => {
+        if (!p.alive || !p.hasPos || p.knocked) return;
+        if (squadKeyOf(room, p.squad, p.team) ===
+            squadKeyOf(room, b.squad, b.team)) return;
+        const afk = p.background || !clients.has(p.id);
+        if (!afk) return;
+        const d = Math.hypot(p.x - b.x, p.z - b.z);
+        if (d < 70) {
+          const rate = (2.25 - 1.5 * Math.min(1, d / 70)) *
+            b.skill;
+          /* sirf sabse tez maarne wala ek bot (client catch-up
+             jaisa) — saare bot ek saath pighla nahi denge */
+          const dmg = rate * dt;
+          if (dmg > (p._simDmg || 0)) {
+            p._simDmg = dmg;
+            p._simAttacker = b.name;
+          }
+        }
+      });
+    }
+    for (const [victim, e] of dmgIn) {
+      const wasAlive = victim.alive;
+      e.attacker.damageDealt = (e.attacker.damageDealt || 0) +
+        e.amount;
+      damageBotSim(room, victim, e.amount, e.attacker.name,
+        "shot");
+      if (wasAlive && !victim.alive) e.attacker.kills++;
+    }
+    room.players.forEach((p) => {
+      if (p._simDmg > 0 && p.alive) {
+        const dmg = p._simDmg;
+        const attacker = p._simAttacker || "";
+        p._simDmg = 0;
+        p.lastAttackerName = attacker;
+        applyDamage(room, p, dmg, null, "shot", "ak47",
+          false, { x: p.x, z: p.z });
+      }
+    });
+  }
+  /* hard cap: 40 minute (sim samay) me match khatm pakka */
+  const elapsedMin = (now() - (room.startedAt || now())) /
+    60000 * (room.simSpeed || 1);
+  if (elapsedMin > 40 && room.phase !== "finished") {
+    const squads = aliveSquadKeys(room);
+    if (squads.size > 1) {
+      /* sabse zyada zinda squad jeeta, baaki placement se bahar */
+      let bestKey = null, bestN = -1;
+      for (const k of squads) {
+        let n = 0;
+        room.players.forEach((p) => {
+          if (p.alive && squadKeyOf(room, p.squad, p.team) ===
+              k) n++;
+        });
+        for (const b of room.bots)
+          if (b.alive && squadKeyOf(room, b.squad, b.team) ===
+              k) n++;
+        if (n > bestN) { bestN = n; bestKey = k; }
+      }
+      for (const b of room.bots)
+        if (b.alive && squadKeyOf(room, b.squad, b.team) !==
+            bestKey) killBot(room, b, "ZONE", "zone");
+      room.players.forEach((p) => {
+        if (p.alive && squadKeyOf(room, p.squad, p.team) !==
+            bestKey) killPlayer(room, p, null, "ZONE", "");
+      });
+    }
+    checkMatchWinner(room);
+  }
+}
+/* TDM: koi foreground asli player na ho to bot score aage
+   badhe, match timer/target par khatm ho. Foreground ho to
+   client tdm_point report karta hai (double nahi). */
+function tickTdmSim(room, dt, rnd) {
+  /* TEST mode: bot fire nahi karega, score aage nahi badhega. */
+  if (botTestMode()) return;
+  const anyForeground = [...room.players.values()]
+    .some((p) => clients.has(p.id) && !p.background);
+  if (anyForeground) return;
+  room.tdmSimT = (room.tdmSimT || 0) + dt;
+  if (room.tdmSimT < 7) return;
+  room.tdmSimT = 0;
+  const team = rnd() < 0.5 ? "blue" : "red";
+  room.tdmScore[team]++;
+  /* Leaderboard bhi aage badhe (owner: kuch rukna nahi):
+     scoring team ke kisi bot/player ko kill, doosri team
+     ke kisi ko death. Background asli player ko kill credit
+     nahi — woh khel hi nahi raha, bot hi marega. */
+  const scorers = (room.bots || []).filter((b) => b.team === team);
+  const victims = [
+    ...(room.bots || []).filter((b) => b.team !== team),
+    ...[...room.players.values()].filter((p) =>
+      p.team !== team && p.alive)];
+  if (scorers.length) {
+    const k = scorers[Math.floor(rnd() * scorers.length)];
+    k.kills = (k.kills || 0) + 1;
+    k.damageDealt = (k.damageDealt || 0) + 200;
+  }
+  if (victims.length) {
+    const v = victims[Math.floor(rnd() * victims.length)];
+    v.deaths = (v.deaths || 0) + 1;
+    if (v.id && room.players.has(v.id)) {
+      /* Asli player mara sim me: respawn haalat wapas —
+         rejoin par zinda milega, score pehle hi jud gaya. */
+      v.hp = 200; v.alive = true; v.knocked = false;
+    }
+  }
+  broadcastRoom(room, { t: "tdm_score",
+    tdmScore: room.tdmScore, tdmTarget: TDM_TARGET,
+    tdmTimeLeft: tdmTimeLeft(room), serverTime: now() });
+  if (room.tdmScore[team] >= TDM_TARGET) finishTdm(room, team);
+}
+
 function finishTdm(room, team) {
   if (room.phase === "finished") return;
   room.winnerTeam = team;
+  room.phase = "finished";
   room.finishedAt = now();
   room.players.forEach((p) => {
     p.placement = team === "draw" ? 2 : (p.team === team ? 1 : 2);
+  });
+  /* Result record (owner 30 Dec): bahar gaya player bhi —
+     early leaver ka loss pehle record ho chuka hoga, woh
+     dobara nahi hoga aur win use nahi milega. */
+  room.players.forEach((p) => {
+    recordMatchResult(room, p, { placement: p.placement });
   });
   const winP = [...room.players.values()]
     .find((p) => p.team === team);
@@ -787,7 +1487,8 @@ function broadcastDamage(room, victim, extra) {
   broadcastRoom(room, Object.assign({
     t: "damage", targetId: victim.id, targetName: victim.name,
     hp: Math.round(victim.hp), knocked: !!victim.knocked,
-    bleed: Math.max(0, Math.round(victim.bleed || 0)),
+    bleed: Math.max(0, Math.round((victim.bleed || 0) * 10) / 10),
+    knockCount: victim.knockCount | 0,
     alive: victim.alive
   }, extra || {}));
 }
@@ -798,20 +1499,25 @@ function matchCelebrating(room) {
 }
 function killPlayer(room, victim, killer, cause, weapon) {
   if (!victim.alive || matchCelebrating(room)) return;
+  const aliveBefore = aliveTotal(room);
   victim.alive = false; victim.knocked = false;
   victim.hp = 0; victim.bleed = 0;
   victim.deaths = (victim.deaths || 0) + 1;
   if (killer && killer.id !== victim.id) killer.kills++;
   { const vs = statsOf(victim.id); vs.deaths++;
+    victim.deathCounted = true;
     saveStore(); }
-  const aliveLeft = roomAlive(room);
+  const aliveLeft = aliveTotal(room);
   /* Placement protocol me asal: BR me mare par kam-se-kam
      placement = bache asli player + 1 (bot samet asal placement
      client result me isse bada ho sakta hai, chhota nahi).
      TDM me placement team result se (1 jeet / 2 haar). */
   let placement = room.mode === "tdm" ? 2 : null;
   if (room.mode !== "tdm") {
-    placement = aliveLeft + 1;
+    /* Placement asal alive (asli + server bots) se: marne ke
+       samay kul zinda hi placement hai. */
+    placement = Math.max(aliveBefore, aliveLeft + 1);
+    if (victim.earlyLeaver) placement = Math.max(2, placement);
     victim.minPlacement = placement;
     if (!victim.placement) victim.placement = placement;
   }
@@ -844,7 +1550,13 @@ function killPlayer(room, victim, killer, cause, weapon) {
       room.mode + " " + room.map + " room " + room.code +
       " placement~" + (aliveLeft + 1) + " kills " + (victim.kills || 0) +
       " cause " + (cause || "shot"));
-    if (aliveLeft === 1 && !room.winnerId) {
+    /* Winner aakhri zinda squad (bots samet) — pehle sirf
+       asli player gin kar winner ghoshit ho jata tha jabki
+       98 bot zinda hote the. Party/custom room me server
+       bots nahi hain, wahan purana vyavhaar hi chalega. */
+    if (!checkMatchWinner(room) && aliveLeft === 1 &&
+        !room.winnerId && (!room.bots ||
+        room.bots.length === 0)) {
       room.players.forEach((pp) => {
         if (pp.alive) {
           room.winnerId = pp.id;
@@ -855,11 +1567,18 @@ function killPlayer(room, victim, killer, cause, weapon) {
           broadcastRoom(room, { t: "winner", mode: room.mode,
             ranked: !!room.ranked, id: pp.id, name: pp.name,
             kills: pp.kills || 0, placement: 1,
-            alive: 1 });
+            alive: 1, aliveTotal: 1, serverTime: now() });
+          recordMatchResult(room, pp, { placement: 1 });
         }
       });
       broadcastRoom(room, roomView(room));
     }
+    /* Background/offline me mara: result server hi record
+       karega, wapas aane par pending result dikhega.
+       Foreground wala apna match_result bhejega (bot kills
+       usi ke paas hain), isliye yahan record nahi. */
+    if (victim.background || !clients.has(victim.id))
+      recordMatchResult(room, victim, { placement });
   }
   adminLog("info", "room " + room.code + " " + victim.name + " died (" +
     (cause || "shot") + " by " + (killer ? killer.name : "zone") +
@@ -867,8 +1586,38 @@ function killPlayer(room, victim, killer, cause, weapon) {
     (room.mode === "tdm"
       ? " tdm " + room.tdmScore.blue + "-" + room.tdmScore.red : ""));
 }
+/* Owner order 31 Dec 2026: bot ki goli pehle 13 se 23
+   lagti thi (82 x random 0.16-0.28 = 13.12-22.96), ab
+   usi ka aadha — har bot goli 6.56-11.48, banduk/headshot
+   jo bhi ho. Client bot_system loot_table.bot_bullet_damage
+   se yahi bhejta hai; server self_damage (cause shot) par
+   11.48 ki cap lagata hai taaki zyada bheja damage kat
+   jaye aur asal range wala damage kate nahi.
+   bots.damage_scale admin setting hai, default 1 par cap
+   bilkul 11.48 rahegi. Real player hit (t:"hit") is cap
+   me nahi aata. Melee/grenade/zone/vehicle alag caps. */
+const BOT_BULLET_DAMAGE_MIN = 6.56;  /* 13.12 ka aadha */
+const BOT_BULLET_DAMAGE_MAX = 11.48; /* 22.96 ka aadha */
+function botBulletDamageCap() {
+  const gc = gameConfig() || {};
+  /* TEST mode: bot goli hi nahi chalega, cap 0. */
+  if ((gc.bots || {}).difficulty === "test") return 0;
+  const scale = Number((gc.bots || {}).damage_scale);
+  return BOT_BULLET_DAMAGE_MAX * (scale > 0 ? scale : 1);
+}
+/* TEST bot mode (owner 31 Dec 2026, Admin Bot level = TEST):
+   bot fire nahi karega, sirf map par ghumega. Client
+   bot_system bhi yahi karta hai; server sim me bhi ladai
+   band, warna background match me bot aapas me marte
+   rehte aur alive ginati game se alag ho jaati. */
+function botTestMode() {
+  const gc = gameConfig() || {};
+  return (gc.bots || {}).difficulty === "test";
+}
 function applyDamage(room, victim, dmg, killer, cause, weapon, head, fromPos) {
   if (!room.started || !victim.alive || matchCelebrating(room)) return;
+  /* Har cause ki apni cap upar pehle se lagi hai (bot goli
+     11.48), ye 200 sirf aakhri guard hai. */
   dmg = Math.max(0, Math.min(200, Number(dmg) || 0));
   if (dmg <= 0) return;
   if (killer && killer.id !== victim.id) {
@@ -887,7 +1636,8 @@ function applyDamage(room, victim, dmg, killer, cause, weapon, head, fromPos) {
     x: fromPos ? fromPos.x : null, z: fromPos ? fromPos.z : null
   };
   if (victim.knocked) {
-    victim.bleed = Math.max(0, (victim.bleed || 0) - dmg * 0.25);
+    victim.bleed = Math.max(0, (victim.bleed || 0) -
+      dmg / 100 * knockBleedSeconds(victim.knockCount));
     broadcastDamage(room, victim, meta);
     if (victim.bleed <= 0)
       killPlayer(room, victim,
@@ -898,7 +1648,7 @@ function applyDamage(room, victim, dmg, killer, cause, weapon, head, fromPos) {
   victim.hp -= dmg;
   if (victim.hp <= 0) {
     if (room.mode !== "tdm" && teammatesUp(room, victim) > 0) {
-      victim.knocked = true; victim.hp = 1; victim.bleed = 60;
+      startKnock(victim); victim.hp = 1;
       broadcastDamage(room, victim, Object.assign({}, meta,
         { knockedNow: true }));
       broadcastRoom(room, roomView(room));
@@ -933,11 +1683,22 @@ setInterval(() => {
         room.phase !== "finished" && room.zoneStartAt &&
         now() >= room.zoneStartAt - 1000)
       broadcastZone(room);
+    /* Server match sim (owner 30 Dec): owner minimize/left
+       kar de tab bhi match winner tak chalta rahega. */
+    tickMatchSim(room, 0.5);
+    /* Khatm match ka room kuch der baad saaf (result pending
+       store me rehta hai, room ki zaroorat nahi). */
+    if (room.phase === "finished" && room.finishedAt &&
+        now() - room.finishedAt > 10 * 60000)
+      rooms.delete(room.code);
     if (matchCelebrating(room)) return;
     room.players.forEach((p) => {
       if (!p.alive || !p.knocked) return;
       const rescuePossible = teammatesUp(room, p) > 0;
-      p.bleed -= rescuePossible ? 0.5 : 10; /* no squad up: ~3s */
+      /* Squad zinda: asal samay 1s/s. Koi revive karne wala
+         nahi: poori bar ~3s me khatm (purana vyavhaar). */
+      p.bleed -= rescuePossible ? 0.5
+        : knockBleedSeconds(p.knockCount) / 6;
       if (p.bleed <= 0) {
         killPlayer(room, p,
           p.lastHitBy ? room.players.get(p.lastHitBy) : null,
@@ -952,9 +1713,35 @@ function leaveRoom(conn, silent) {
   conn.room = null;
   const p = room.players.get(conn.playerId);
   if (p) {
-    if (room.started && p.alive && !silent)
-      killPlayer(room, p, null, "LEFT");
+    if (room.started && p.alive && !silent &&
+        room.phase !== "finished") {
+      /* Beech match chhoda (owner 30 Dec): spawn island/plane
+         se pehle penalty nahi, uske baad early leaver — loss,
+         merit/rank kata, statistics par asar. Match baaki
+         logo/bots ke liye winner tak chalta rahega. */
+      if (room.phase === "spawn_island") {
+        const st = statsOf(p.id);
+        st.matches = Math.max(0, st.matches - 1);
+        p.alive = false;
+        saveStore();
+      } else {
+        p.earlyLeaver = true;
+        killPlayer(room, p, null, "LEFT");
+        recordMatchResult(room, p,
+          { placement: p.placement, earlyLeaver: true });
+      }
+    }
     room.players.delete(conn.playerId);
+  }
+  /* Match chal raha ho to room khaali hone par bhi zinda
+     rahega — bots ladte rahenge, winner banege, result
+     record hoga (owner 30 Dec). Khatm ke 10 min baad tick
+     saaf kar dega. */
+  if (room.players.size === 0 && room.started &&
+      room.phase !== "finished") {
+    adminLog("info", "room " + room.code +
+      " all real players left, match sim continues");
+    return;
   }
   if (room.players.size === 0) { rooms.delete(room.code);
     if (room.kind === "match" && !room.started &&
@@ -981,7 +1768,8 @@ function joinRoom(conn, room) {
     p = {
       id: conn.playerId, name: conn.name, ready: false,
       alive: !room.started, hp: 200, kills: 0, deaths: 0,
-      knocked: false, bleed: 0, team: "blue", botSquadAlive: 0,
+      knocked: false, bleed: 0, knockCount: 0,
+      team: "blue", botSquadAlive: 0,
       x: 0, y: 0, z: 0, hasPos: false, lastHitBy: null,
       damageDealt: 0, placement: null, minPlacement: null,
       lastZoneDamageAt: 0,
@@ -990,6 +1778,7 @@ function joinRoom(conn, room) {
     room.players.set(conn.playerId, p);
   }
   p.name = conn.name;
+  p.background = false;
   if (p.graceTimer) { clearTimeout(p.graceTimer); p.graceTimer = null; }
   broadcastRoom(room, roomView(room));
   return p;
@@ -1004,12 +1793,119 @@ function matchResumedMsg(room, me) {
     serverTime: now(), tdmScore: room.tdmScore,
     tdmTarget: TDM_TARGET, tdmTimeLeft: tdmTimeLeft(room),
     myHp: Math.round(me.hp), myKnocked: !!me.knocked, myAlive: me.alive,
+    /* Owner v1.6.1: rejoin par pehle kill gayab — apne
+       kills/deaths/damage + poori leaderboard (asli player +
+       server bot) saath bhejo, client waisa hi restore kare. */
+    myKills: me.kills || 0, myDeaths: me.deaths || 0,
+    myDamage: Math.round(me.damageDealt || 0),
+    leaderboard: [
+      ...[...room.players.values()].map((p) => ({
+        name: p.name, team: p.team || "blue", bot: false,
+        kills: p.kills || 0, deaths: p.deaths || 0,
+        damage: Math.round(p.damageDealt || 0),
+        alive: !!p.alive })),
+      ...(room.bots || []).map((b) => ({
+        name: b.name, team: b.team || "blue", bot: true,
+        kills: b.kills || 0, deaths: b.deaths || 0,
+        damage: Math.round(b.damageDealt || 0),
+        alive: !!b.alive }))
+    ].sort((a, b) => b.kills - a.kills || b.damage - a.damage),
+    myBleed: Math.max(0, Math.round((me.bleed || 0) * 10) / 10),
+    myKnockCount: me.knockCount | 0,
+    /* Rejoin popup YES (owner 30 Dec): character jahan tha wahi
+       se — aakhri server position/yaw/weapon, spawn timer bacha
+       hua, zinda bots (local bot count ke liye). */
+    myPos: me.hasPos ? { x: me.x, y: me.y, z: me.z } : null,
+    myYaw: typeof me.yaw === "number" ? me.yaw : null,
+    myWeapon: me.weapon || "",
+    myStance: me.stance || "stand", myDrop: me.drop || "",
+    spawn_left_sec: room.phase === "spawn_island" &&
+        room.spawnJoinUntil
+      ? Math.max(0, Math.round((room.spawnJoinUntil - now()) / 1000))
+      : 0,
+    botFill: botsAlive(room),
+    phaseElapsedSec: room.phaseAt
+      ? Math.max(0, Math.round((now() - room.phaseAt) / 1000)) : 0,
+    zoneElapsedSec: room.zoneStartAt
+      ? Math.max(0, Math.round((now() - room.zoneStartAt) / 1000))
+      : 0,
+    aliveTotal: aliveTotal(room), botsAlive: botsAlive(room),
+    finished: room.phase === "finished",
+    myPlacement: me.placement || null,
+    killerName: me.lastAttackerName || "",
+    winnerName: room.winnerName || null,
+    result: me.recordedResult ||
+      (store.pendingResults || {})[me.id] || null,
     players: [...room.players.values()].map((p) => ({
       id: p.id, name: p.name, hp: Math.round(p.hp),
       knocked: !!p.knocked, alive: p.alive, kills: p.kills,
       squad: p.squad || 0, placement: p.placement || null,
+      deaths: p.deaths || 0,
+      damage: Math.round(p.damageDealt || 0),
       team: p.team || "blue", online: clients.has(p.id)
     }))
+  };
+}
+
+/* ---------- rejoin popup (owner 30 Dec 2026) ----------
+   Banda match khelte hue game poora band (app kill) kar de,
+   phir game khole to lobby par popup: "Your last match is
+   still running. Do you want to rejoin?" YES = wahi match,
+   character wahi jagah, zone/timer catch-up. NO = lobby.
+   Popup sirf tab jab match sach me chal raha ho AUR character
+   zinda ho. Match khatm / character mar gaya / LOBBY button se
+   chhoda (early leaver, room se bahar ya dead) = koi popup
+   nahi, result wala system pehle jaisa.
+   Faisla server ka hai: client sirf rejoin_check bhejta hai,
+   server rooms me player ko dhoondh kar offer deta hai —
+   client ke saved code par bharosa nahi (code sirf hint hai).
+   NO dabane par offer dobara nahi aayega (rejoinDeclined),
+   character match me khada rahega, result aakhir me pending
+   result se milega. Naya match shuru karne par purana room
+   chhoot jata hai (joinRoom silent leave). */
+function findRejoinRoom(uid, codeHint) {
+  let best = null;
+  rooms.forEach((room) => {
+    if (!room.started || room.phase === "finished") return;
+    if (!room.players.has(uid)) return;
+    if (!best || (room.startedAt || 0) > (best.startedAt || 0))
+      best = room;
+  });
+  if (best) return best;
+  /* Code hint wala room khatm/dead haalat batane ke liye. */
+  if (codeHint) {
+    const r = rooms.get(String(codeHint).toUpperCase().slice(0, 6));
+    if (r && r.players.has(uid)) return r;
+  }
+  return null;
+}
+function rejoinOfferState(room, uid) {
+  if (!room) return { offer: false, reason: "none" };
+  const p = room.players.get(uid);
+  if (!p) return { offer: false, reason: "none" };
+  if (room.phase === "finished" || p.recordedResult)
+    return { offer: false, reason: "finished" };
+  if (p.earlyLeaver || p.lobby)
+    return { offer: false, reason: "left" };
+  if (p.rejoinDeclined)
+    return { offer: false, reason: "declined" };
+  /* TDM me maut = respawn, isliye wahan alive check nahi;
+     baaki mode me character zinda hona zaroori hai. */
+  if (!p.alive && room.mode !== "tdm")
+    return { offer: false, reason: "dead" };
+  return { offer: true, reason: "running", p };
+}
+function rejoinOfferMsg(room, p) {
+  return {
+    t: "rejoin_offer", code: room.code, map: room.map,
+    mode: room.mode, ranked: !!room.ranked,
+    phase: room.phase || "match", serverTime: now(),
+    aliveTotal: aliveTotal(room), botsAlive: botsAlive(room),
+    myHp: Math.round(p.hp), myKnocked: !!p.knocked,
+    spawn_left_sec: room.phase === "spawn_island" &&
+        room.spawnJoinUntil
+      ? Math.max(0, Math.round((room.spawnJoinUntil - now()) / 1000))
+      : 0
   };
 }
 
@@ -1339,7 +2235,8 @@ const waitingMatches = new Map(); /* mode -> room */
 function v27Store() {
   for (const k of ["progress", "stats", "claims", "owned", "balances",
       "avatars", "fcmTokens", "lastMatch", "passState",
-      "equipped", "matchHistory", "directMessages"])
+      "equipped", "matchHistory", "directMessages",
+      "pendingResults"])
     if (!store[k] || typeof store[k] !== "object" || Array.isArray(store[k]))
       store[k] = {};
 }
@@ -1349,8 +2246,22 @@ function statsOf(uid) {
   if (!store.stats[uid]) store.stats[uid] = {
     matches: 0, wins: 0, kills: 0, deaths: 0, damage: 0, headshots: 0,
     revives: 0, surviveMin: 0, squadMatches: 0, rifleKills: 0,
-    top10: 0, dmRounds: 0, logins: 0, xp: 0, level: 1, rankPoints: 0 };
-  return store.stats[uid];
+    top10: 0, dmRounds: 0, logins: 0, xp: 0, level: 1, rankPoints: 0, rankPeak: 0,
+    merit: 100, earlyLeaves: 0, leaveStrikes: [],
+    rankedBanUntil: 0 };
+  const st = store.stats[uid];
+  /* purane record me naye field (merit/cooldown) bhar do */
+  if (st.merit === undefined) st.merit = 100;
+  if (st.earlyLeaves === undefined) st.earlyLeaves = 0;
+  if (!Array.isArray(st.leaveStrikes)) st.leaveStrikes = [];
+  if (st.rankedBanUntil === undefined) st.rankedBanUntil = 0;
+  /* Rank points 0 se neeche kabhi nahi (31 Dec) */
+  if (!(st.rankPoints >= 0)) st.rankPoints = 0;
+  /* Rank rewards peak (31 Dec): sabse uncha points kabhi —
+     points girne par bhi pahuncha hua rank reward khula rahe. */
+  if (!(st.rankPeak >= 0)) st.rankPeak = 0;
+  if (st.rankPeak < st.rankPoints) st.rankPeak = st.rankPoints;
+  return st;
 }
 function balanceOf(uid) {
   v27Store();
@@ -1413,6 +2324,20 @@ function ownedOf(uid) {
     store.owned[uid] = {};
   return store.owned[uid];
 }
+/* Rank rewards view (31 Dec): peak points + claim kiye hue rank
+   index list. Amount rank_system.js REWARD_COINS se, claim
+   rank_reward_claim case me server hi deta hai ek baar. */
+function rankRewardKey(uid, index) {
+  return uid + "|rank_reward|" + index;
+}
+function rankRewardsView(uid) {
+  const st = statsOf(uid);
+  const claimed = [];
+  for (let i = 0; i < RankSystem.LADDER.length; i++)
+    if (store.claims[rankRewardKey(uid, i)]) claimed.push(i);
+  return { peak_points: Math.max(st.rankPeak || 0,
+      st.rankPoints || 0), claimed };
+}
 function progressView(uid) {
   const st = statsOf(uid), bal = balanceOf(uid);
   const pass = passStateOf(uid);
@@ -1426,6 +2351,7 @@ function progressView(uid) {
     nickname: (accountByUid(uid) || {}).name ||
       (store.players[uid] || {}).name || null,
     daily_login: dailyLoginView(uid),
+    rank_rewards: rankRewardsView(uid),
     avatar: store.avatars[uid] || "",
     equipped: (store.equipped || {})[uid] || {},
     match_history: ((store.matchHistory || {})[uid] || []).slice(0, 30),
@@ -1562,7 +2488,12 @@ function applyRankReset(cfg) {
   if (!cfg.rank || !cfg.rank.reset_requested) return false;
   v27Store();
   for (const uid of Object.keys(store.stats))
-    if (store.stats[uid]) store.stats[uid].rankPoints = 0;
+    if (store.stats[uid]) {
+      store.stats[uid].rankPoints = 0;
+      store.stats[uid].rankPeak = 0;
+    }
+  for (const k of Object.keys(store.claims))
+    if (k.includes("|rank_reward|")) delete store.claims[k];
   cfg.rank.reset_requested = false;
   adminLog("info", "rank points reset by admin config");
   return true;
@@ -1922,8 +2853,14 @@ function emoteStoreItems() {
     ? cfg.gesture_granite : 299;
   const dp = Number.isFinite(cfg.dance_granite)
     ? cfg.dance_granite : 499;
-  const mk = (clip, price) => ({ id: "emote_" + clip, type: "emote",
-    name: clip.replace(/_/g, " ").toUpperCase(), anim: clip,
+  /* Levan salute clip default free SALUTE (emote_salute) se
+     alag hai — id bhi alag (emote_salute_levan, naam SALUTE 2),
+     warna kharida hua duplicate id se game me gayab ho jaata
+     tha (30 Dec check). Game catalog me bhi wahi id hai. */
+  const mk = (clip, price) => ({ id: clip === "salute"
+      ? "emote_salute_levan" : "emote_" + clip, type: "emote",
+    name: clip === "salute" ? "SALUTE 2"
+      : clip.replace(/_/g, " ").toUpperCase(), anim: clip,
     section: "character_emotes", currency: "sCoins", price,
     rarity: "", iconUrl: "", modelUrl: "", active: true });
   return [...EMOTE_GESTURES.map((c) => mk(c, gp)),
@@ -2233,7 +3170,8 @@ function leaderboardView(limit) {
       deaths: st.deaths || 0, damage: st.damage || 0,
       headshots: st.headshots || 0, matches: st.matches || 0,
       level: st.level || 1, xp: st.xp || 0,
-      rankPoints: st.rankPoints || 0,
+      rankPoints: Math.max(0, st.rankPoints || 0),
+      rank: RankSystem.rankInfo(st.rankPoints).name,
       coins: bal.coins, granite: bal.granite, sCoins: bal.granite,
       balance: bal,
       avatar: store.avatars[uid] || "",
@@ -2324,10 +3262,14 @@ function startMatchRoom(room) {
   }
   list.forEach((pp, i) => {
     pp.alive = true; pp.hp = 200; pp.kills = 0; pp.deaths = 0;
-    pp.knocked = false; pp.bleed = 0; pp.lastHitBy = null;
+    pp.knocked = false; pp.bleed = 0; pp.knockCount = 0;
+    pp.lastHitBy = null;
     pp.lastAttackerName = ""; pp.lobby = false; pp.hasPos = false;
     pp.damageDealt = 0; pp.placement = null; pp.minPlacement = null;
     pp.lastZoneDamageAt = 0;
+    pp.earlyLeaver = false; pp.recordedResult = null;
+    pp.rejoinDeclined = false; pp.penaltyApplied = false;
+    pp.weapon = ""; pp.stance = "stand"; pp.drop = "";
     pp.squad = squadOf[pp.id] !== undefined ? squadOf[pp.id]
       : Math.floor(i / 4);
     pp.team = room.mode === "tdm"
@@ -2477,7 +3419,8 @@ function lateJoinMatch(conn, room, party) {
     if (!c) continue;
     const pl = joinRoom(c, room);
     pl.alive = true; pl.hp = 200; pl.kills = 0; pl.deaths = 0;
-    pl.knocked = false; pl.bleed = 0; pl.lastHitBy = null;
+    pl.knocked = false; pl.bleed = 0; pl.knockCount = 0;
+    pl.lastHitBy = null;
     pl.lastAttackerName = ""; pl.lobby = false; pl.hasPos = false;
     pl.squad = squad;
     pl.team = room.mode === "tdm"
@@ -2487,6 +3430,7 @@ function lateJoinMatch(conn, room, party) {
     if (room.players.size > 1) st.squadMatches++;
     bumpPeriod(id, "matches", 1);
     if (room.players.size > 1) bumpPeriod(id, "squad", 1);
+    removeOneBotForLateJoin(room);
     joined.push(pl);
   }
   if (!joined.length) return;
@@ -2562,6 +3506,20 @@ function findMatch(conn, m) {
     return;
   }
   const mm = parseMapMode(m, null);
+  /* Ranked cooldown (owner 30 Dec): baar-baar early leave par
+     ranked kuch der band, unranked khula rahega. */
+  if (mm.ranked) {
+    const st = statsOf(conn.playerId);
+    const leftMs = (st.rankedBanUntil || 0) - now();
+    if (leftMs > 0) {
+      send(conn, { t: "error", code: "ranked_cooldown",
+        msg: "Ranked cooldown — " +
+          Math.ceil(leftMs / 60000) + " min left",
+        cooldownLeftSec: Math.ceil(leftMs / 1000),
+        rankedBanUntil: st.rankedBanUntil });
+      return;
+    }
+  }
   const gcModes = gameConfig().modes;
   if ((mm.mode === "classic" && !gcModes.classic) ||
       (mm.mode === "tdm" && !gcModes.tdm)) {
@@ -2707,6 +3665,25 @@ function handleV27(conn, m, room, me) {
         const total = room.tdmScore.blue + room.tdmScore.red;
         if (total > 4 + elapsed / 2) return true;
         room.tdmScore[team]++;
+        /* Leaderboard credit: client killer/victim naam
+           bhejta hai (YOU = report karne wala player, warna
+           bot naam). Pehle sirf score judta tha, kills
+           server par 0 rehte the — rejoin par gayab. */
+        const killerName = String(data.killer || "").slice(0, 40);
+        const victimName = String(data.victim || "").slice(0, 40);
+        if (killerName === "YOU") {
+          me.kills = (me.kills || 0) + 1;
+        } else if (killerName) {
+          const kb = (room.bots || []).find(
+            (b) => b.name === killerName);
+          if (kb) { kb.kills = (kb.kills || 0) + 1;
+            kb.damageDealt = (kb.damageDealt || 0) + 200; }
+        }
+        if (victimName) {
+          const vb = (room.bots || []).find(
+            (b) => b.name === victimName);
+          if (vb) vb.deaths = (vb.deaths || 0) + 1;
+        }
         broadcastRoom(room, { t: "tdm_score",
           tdmScore: room.tdmScore, tdmTarget: TDM_TARGET, tdmTimeLeft: tdmTimeLeft(room) });
         if (room.tdmScore[team] >= TDM_TARGET)
@@ -2733,8 +3710,34 @@ function handleV27(conn, m, room, me) {
       if (!rateOk(conn, "mresult", 2)) return true;
       const code = String(m.code || (room && room.code) || "").slice(0, 12);
       const key = uid + "|result|" + code;
-      if (!code || store.claims[key]) {
+      if (!code) {
         send(conn, { t: "error", msg: "Result already recorded" });
+        return true;
+      }
+      if (store.claims[key]) {
+        /* Server pehle record kar chuka (background me death/
+           winner/early leave): client ke asal kills/damage ka
+           delta jodo, reward/rank/merit dobara nahi. */
+        const rr = rooms.get(code);
+        const mp = rr ? rr.players.get(uid) : null;
+        let merged = null;
+        if (rr && mp) merged = mergeMatchResultDelta(rr, mp, m);
+        send(conn, { t: "match_result_ok",
+          rewardCoins: 0, rewardXp: 0,
+          rankPoints: merged ? merged.rankPoints : 0,
+          rank_points_total: statsOf(uid).rankPoints,
+          rank: RankSystem.rankInfo(
+            statsOf(uid).rankPoints).name,
+          placement: merged ? merged.placement
+            : (m.placement | 0),
+          kills: merged ? merged.kills : (m.kills | 0),
+          damage: merged ? merged.damage : (m.damage | 0),
+          earlyLeaver: merged ? merged.earlyLeaver
+            : !!m.earlyLeaver,
+          mode: rr ? rr.mode : String(m.mode || "classic"),
+          ranked: !!(rr && rr.ranked),
+          validated: true, alreadyRecorded: true });
+        sendProgress(conn);
         return true;
       }
       /* Anti-cheat plausibility (28 Dec): client result seedha
@@ -2751,7 +3754,8 @@ function handleV27(conn, m, room, me) {
           : "classic");
       const cap = modeCapacity(mode);
       const elapsedSec = rroom && rroom.startedAt
-        ? Math.max(0, (now() - rroom.startedAt) / 1000)
+        ? Math.max(0, (now() - rroom.startedAt) / 1000 *
+            (rroom.simSpeed || 1))
         : Math.max(0, Math.min(2400, (Number(m.surviveMin) || 0) * 60));
       let adjusted = false;
       const clampAdj = (v, lo, hi) => {
@@ -2785,6 +3789,9 @@ function handleV27(conn, m, room, me) {
               (pp.squad || 0) !== (meP.squad || 0))
             enemySquads.add(pp.squad || 0);
         });
+        if (rroom.bots) for (const b of rroom.bots)
+          if (b.alive && (b.squad || 0) !== (meP.squad || 0))
+            enemySquads.add(b.squad || 0);
         let minPlacement = 1 + enemySquads.size;
         if (!meP.alive && meP.minPlacement)
           minPlacement = Math.max(minPlacement, meP.minPlacement);
@@ -2801,52 +3808,22 @@ function handleV27(conn, m, room, me) {
       const revives = clampAdj(m.revives | 0, 0,
         Math.min(20, 2 + Math.floor(elapsedSec / 20)));
       const rifleKills = clampAdj(m.rifleKills | 0, 0, kills);
-      store.claims[key] = now();
-      const st = statsOf(uid);
-      st.kills += kills; st.damage += damage;
-      st.headshots += headshots;
-      st.revives += revives;
-      st.rifleKills += rifleKills;
-      st.surviveMin += survive;
-      if (placement === 1) st.wins++;
-      if (placement <= 10) st.top10++;
-      const gc = gameConfig();
-      /* Rank points sirf asal ranked Classic par. */
-      const rankPts = (rroom && rroom.ranked)
-        ? kills * gc.rank.kill_points +
-          (placement === 1 ? gc.rank.win_points
-            : placement <= 10 ? gc.rank.top10_points : 0)
-        : 0;
-      st.rankPoints += rankPts;
-      bumpPeriod(uid, "kills", kills);
-      bumpPeriod(uid, "damage", damage);
-      bumpPeriod(uid, "survive", Math.round(survive));
-      if (placement === 1) bumpPeriod(uid, "wins", 1);
-      if (placement <= 10) bumpPeriod(uid, "top10", 1);
-      bumpPeriod(uid, "revives", revives);
-      bumpPeriod(uid, "headshots", headshots);
-      bumpPeriod(uid, "rifleKills", rifleKills);
-      /* coin/xp reward game config se (admin editor), phir
-         /admin/control reward multipliers lagte hain */
-      const mr = gc.matchReward;
-      const mult = gameControl().rewards || {};
-      const coinMult = Number.isFinite(Number(mult.coinMultiplier))
-        ? Number(mult.coinMultiplier) : 1;
-      const xpMult = Number.isFinite(Number(mult.xpMultiplier))
-        ? Number(mult.xpMultiplier) : 1;
-      const rewardCoins = Math.round((mr.participation_coins +
-        kills * mr.kill_coins +
-        (placement === 1 ? mr.win_coins
-          : placement <= 10 ? mr.top10_coins : 0)) * coinMult);
-      const rewardXp = Math.round((mr.participation_xp +
-        kills * mr.kill_xp +
-        (placement === 1 ? mr.win_xp
-          : placement <= 10 ? mr.top10_xp : 0)) * xpMult);
-      grantReward(uid, { coins: rewardCoins, xp: rewardXp });
-      const pass = passStateOf(uid);
-      pass.sp += 100 + kills * 10;
-      pass.level = Math.min(passConfig().levels,
-        Math.floor(pass.sp / 1000) + 1);
+      /* Record ek hi jagah se (recordMatchResult): stats,
+         reward, rank, merit/cooldown, history, pending.
+         Early leaver: client flag ya server mark; spawn
+         island par penalty nahi. */
+      const earlyLeaver = !!(m.earlyLeaver ||
+        (meP && meP.earlyLeaver)) &&
+        !(rroom && rroom.phase === "spawn_island");
+      if (meP && earlyLeaver) meP.earlyLeaver = true;
+      const recRoom = rroom || { code, mode,
+        ranked: !!m.ranked, startedAt: now(), players: new Map() };
+      const recP = meP || { id: uid, name: conn.name,
+        alive: placement > 1, kills: 0, damageDealt: 0,
+        placement: null, earlyLeaver };
+      const result = recordMatchResult(recRoom, recP, {
+        placement, kills, damage, headshots, revives,
+        rifleKills, surviveMin: survive, earlyLeaver });
       /* last match ke saathi (team overlay ke liye) */
       if (room) {
         store.lastMatch[uid] = [...room.players.values()]
@@ -2854,20 +3831,22 @@ function handleV27(conn, m, room, me) {
           .map((p) => ({ id: p.id, name: p.name,
             online: clients.has(p.id),
             avatar: store.avatars[p.id] || "" })).slice(0, 20);
+        saveStore();
       }
-      v27Store();
-      if (!Array.isArray(store.matchHistory[uid]))
-        store.matchHistory[uid] = [];
-      store.matchHistory[uid].unshift({
-        placement, kills, damage,
-        mode: String((room && room.mode) || m.mode || "classic"),
-        rank_points: rankPts, at: Math.floor(now() / 1000) });
-      store.matchHistory[uid] = store.matchHistory[uid].slice(0, 30);
-      saveStore();
-      send(conn, { t: "match_result_ok", rewardCoins, rewardXp,
-        coinMultiplier: coinMult, xpMultiplier: xpMult,
-        rankPoints: rankPts, placement, kills, damage,
-        mode, ranked: !!(rroom && rroom.ranked),
+      send(conn, { t: "match_result_ok",
+        rewardCoins: result ? result.rewardCoins : 0,
+        rewardXp: result ? result.rewardXp : 0,
+        rankPoints: result ? result.rankPoints : 0,
+        rank_points_total: result
+          ? result.rank_points_total : statsOf(uid).rankPoints,
+        rank: result ? result.rank
+          : RankSystem.rankInfo(statsOf(uid).rankPoints).name,
+        placement, kills, damage, mode,
+        ranked: !!recRoom.ranked,
+        earlyLeaver,
+        merit: result ? result.merit : statsOf(uid).merit,
+        cooldownMin: result ? result.cooldownMin : 0,
+        rankedBanUntil: result ? result.rankedBanUntil : 0,
         validated: true, adjusted });
       sendProgress(conn);
       return true;
@@ -2886,6 +3865,7 @@ function handleV27(conn, m, room, me) {
         if (pl && (pl.name === targetName || pl.gaming_uid === String(m.target_uid || ""))) targetUid = uid2;
       if (!targetUid) { send(conn, { t: "player_profile", profile: {
         name: targetName, uid: String(m.target_uid || ""), level: 1,
+        rank: "ROOKIE I", rank_points: 0, rankPoints: 0,
         ed: 0, likes: 4, bio: "" } }); return true; }
       const st = statsOf(targetUid);
       const pl = store.players[targetUid] || {};
@@ -2893,6 +3873,17 @@ function handleV27(conn, m, room, me) {
         name: pl.name || targetName,
         uid: pl.gaming_uid || gamingUidOf(targetUid) || "",
         level: st.level || 1,
+        rank: RankSystem.rankInfo(st.rankPoints).name,
+        rank_points: Math.max(0, st.rankPoints || 0),
+        rankPoints: Math.max(0, st.rankPoints || 0),
+        stats: { matches: st.matches || 0, wins: st.wins || 0,
+          top10: st.top10 || 0, kills: st.kills || 0,
+          deaths: st.deaths || 0, damage: st.damage || 0,
+          headshots: st.headshots || 0,
+          revives: st.revives || 0,
+          surviveMin: st.surviveMin || 0,
+          rankPoints: Math.max(0, st.rankPoints || 0),
+          xp: st.xp || 0, level: st.level || 1 },
         ed: st.deaths > 0 ? Math.round((st.kills / st.deaths) * 100) / 100 : st.kills,
         likes: 4 + (((store.profileLikes || {})[targetUid]) || 0),
         bio: pl.bio || "" } });
@@ -2995,6 +3986,40 @@ function handleV27(conn, m, room, me) {
       send(conn, { t: "claim_result", ok: true, id: def.id,
         reward: def.reward });
       send(conn, { t: "missions", missions: missionsView(uid) });
+      sendProgress(conn);
+      return true;
+    }
+    case "rank_reward_claim": {
+      /* Rank reward (31 Dec): peak rank se khula rank ek baar
+         claim, coins server deta hai. Dobara claim / bina
+         pahunche claim server rokta hai. */
+      const idx = Math.floor(Number(m.index));
+      if (!(idx >= 0 && idx < RankSystem.LADDER.length)) {
+        send(conn, { t: "rank_reward_result", ok: false,
+          msg: "BAD RANK" });
+        return true;
+      }
+      const st = statsOf(uid);
+      const peak = Math.max(st.rankPeak || 0, st.rankPoints || 0);
+      if (peak < RankSystem.LADDER[idx][2]) {
+        send(conn, { t: "rank_reward_result", ok: false,
+          index: idx, msg: "RANK LOCKED" });
+        return true;
+      }
+      const key = rankRewardKey(uid, idx);
+      if (store.claims[key]) {
+        send(conn, { t: "rank_reward_result", ok: false,
+          index: idx, msg: "ALREADY CLAIMED",
+          rank_rewards: rankRewardsView(uid) });
+        return true;
+      }
+      const coins = RankSystem.rewardCoins(idx);
+      store.claims[key] = now();
+      grantReward(uid, { coins });
+      send(conn, { t: "rank_reward_result", ok: true,
+        index: idx, reward: { coins },
+        rank: RankSystem.LADDER[idx][0],
+        rank_rewards: rankRewardsView(uid) });
       sendProgress(conn);
       return true;
     }
@@ -3414,13 +4439,41 @@ function pushNotify(uid, title, body) {
   let queued = false;
   if (rec && rec.token) {
     if (!Array.isArray(store.pushQueue)) store.pushQueue = [];
-    store.pushQueue.push({ uid, title, body, at: now(), sent: false });
+    const entry = { uid, title, body, at: now(), sent: false };
+    store.pushQueue.push(entry);
     if (store.pushQueue.length > 500)
       store.pushQueue = store.pushQueue.slice(-500);
     saveStore();
     queued = true;
+    /* Asal phone delivery (30 Dec 2026 fix): pehle queue ke aage
+       kuch hota hi nahi tha. Ab FCM HTTP v1 se bhejte hain jab
+       service account env me ho; na ho to entry queued rehti hai
+       aur admin jawab me fcmConfigured:false sach dikhta hai. */
+    if (Fcm.configured()) {
+      Fcm.sendPush(rec.token, title, body).then((r) => {
+        if (r.ok) {
+          entry.sent = true;
+          entry.sentAt = now();
+        } else {
+          entry.error = r.errorCode || ("HTTP " + r.status);
+          if (r.invalidToken &&
+              store.fcmTokens[uid] &&
+              store.fcmTokens[uid].token === rec.token) {
+            delete store.fcmTokens[uid];
+          }
+          adminLog("warn", "FCM push fail uid " + uid + " " +
+            entry.error);
+        }
+        saveStore();
+      }).catch((e) => {
+        entry.error = String((e && e.message) || e).slice(0, 120);
+        adminLog("warn", "FCM push error uid " + uid + " " +
+          entry.error);
+        saveStore();
+      });
+    }
   }
-  return { queued, online: !!c };
+  return { queued, online: !!c, fcmConfigured: Fcm.configured() };
 }
 /* Admin push (owner 28 Dec 2026 raat): admin app se title+message,
    sab players ya ek player (UID/naam). Sirf ADMIN_TOKEN se chalta
@@ -3701,9 +4754,28 @@ function handle(conn, m) {
       }
       const p = joinRoom(conn, room);
       if (room.started) {
-        /* server hp/knocked/alive win over the client's memory */
-        send(conn, matchResumedMsg(room, p));
+        /* Wapas aaya: haalat ya (match khatm ho gaya ho to)
+           result — owner 30 Dec. */
+        if (room.phase === "finished" || p.recordedResult) {
+          send(conn, { t: "match_result_pending",
+            result: p.recordedResult ||
+              (store.pendingResults || {})[id] || null,
+            finished: room.phase === "finished",
+            serverTime: now() });
+        } else {
+          send(conn, matchResumedMsg(room, p));
+        }
         broadcastRoom(room, roomView(room));
+      }
+    } else {
+      /* Koi rejoin nahi, par bahar rehte match khatm hua tha:
+         pending result ek baar dikhao. */
+      const pend = (store.pendingResults || {})[id];
+      if (pend) {
+        send(conn, { t: "match_result_pending", result: pend,
+          serverTime: now() });
+        delete store.pendingResults[id];
+        saveStore();
       }
     }
     return;
@@ -3924,15 +4996,32 @@ function handle(conn, m) {
       notifyFriendsOf(conn.playerId);
       break;
     case "to_lobby": {
-      /* back in the lobby after a match; party stays together.
-         Leaving a live match alive counts as a death. */
+      /* Lobby wapas. Zinda match chhoda to early leaver
+         (spawn island/plane se pehle penalty nahi), match
+         server par winner tak chalta rahega. */
       if (room && me) {
-        if (room.started && me.alive && room.phase !== "finished" &&
-            room.winnerId !== me.id)
-          killPlayer(room, me, null, "LEFT");
+        if (room.started && me.alive &&
+            room.phase !== "finished" &&
+            room.winnerId !== me.id) {
+          if (room.phase === "spawn_island") {
+            const st = statsOf(me.id);
+            st.matches = Math.max(0, st.matches - 1);
+            me.alive = false;
+            saveStore();
+          } else {
+            me.earlyLeaver = true;
+            killPlayer(room, me, null, "LEFT");
+            recordMatchResult(room, me,
+              { placement: me.placement, earlyLeaver: true });
+          }
+        }
         me.lobby = true; me.ready = false;
         const allBack = [...room.players.values()].every(
-          (p) => p.lobby || !clients.has(p.id));
+          (p) => p.lobby || !clients.has(p.id)) &&
+          /* match khatm na hua ho to room reset/delete nahi:
+             bots ladte rahenge, winner banege */
+          (room.phase === "finished" || !room.started ||
+           room.kind !== "match");
         if (allBack) {
           adminLog("info", "room " + room.code +
             " match ended (all back in lobby)");
@@ -3941,7 +5030,7 @@ function handle(conn, m) {
           room.winnerId = null; room.winnerTeam = null;
           room.players.forEach((p) => {
             p.alive = true; p.hp = 200; p.knocked = false;
-            p.bleed = 0; p.lobby = false; p.ready = false;
+            p.bleed = 0; p.knockCount = 0; p.lobby = false; p.ready = false;
           });
           /* Squad lobby wapas (owner 29 Dec): match room me ghuli
              party ko alag party room me lautao, READY reset ke
@@ -4041,7 +5130,8 @@ function handle(conn, m) {
       const cap = modeCapacity(room.mode);
       list.forEach((pp) => {
         pp.alive = true; pp.hp = 200; pp.kills = 0; pp.deaths = 0;
-        pp.knocked = false; pp.bleed = 0; pp.lastHitBy = null;
+        pp.knocked = false; pp.bleed = 0; pp.knockCount = 0;
+    pp.lastHitBy = null;
         pp.lastAttackerName = ""; pp.lobby = false;
         pp.squad = 0;
         pp.team = room.mode === "tdm" ? "blue" : "squad0";
@@ -4071,17 +5161,115 @@ function handle(conn, m) {
         " started, " + list.length + " players, map " + room.map);
       break;
     }
+    case "background": {
+      /* Minimize/foreground (owner 30 Dec): character match
+         me khada rahega, server match chalata rahega. */
+      if (room && me && room.started) {
+        me.background = !!m.background;
+        if (!me.background) {
+          send(conn, matchResumedMsg(room, me));
+          broadcastZone(room);
+        }
+        broadcastRoom(room, roomView(room));
+      }
+      break;
+    }
+    case "rejoin_check": {
+      /* Game dobara khula (app kill ke baad): lobby popup
+         dikhana hai ya nahi, server batayega. Auto-join NAHI
+         hota — pehle popup, YES par hi rejoin_accept. */
+      const rroom = findRejoinRoom(conn.playerId, m.code);
+      const st = rejoinOfferState(rroom, conn.playerId);
+      if (st.offer) {
+        send(conn, rejoinOfferMsg(rroom, st.p));
+        adminLog("info", "rejoin offer uid " + conn.playerId +
+          " room " + rroom.code + " phase " + rroom.phase);
+      } else {
+        send(conn, { t: "rejoin_unavailable",
+          reason: st.reason, serverTime: now() });
+      }
+      break;
+    }
+    case "rejoin_accept": {
+      /* Popup YES: wahi chal raha match join karo, poori
+         haalat (position/zone/timer/HP) match_resumed me. */
+      const aroom = findRejoinRoom(conn.playerId, m.code);
+      const ast = rejoinOfferState(aroom, conn.playerId);
+      if (!ast.offer) {
+        send(conn, { t: "rejoin_unavailable",
+          reason: ast.reason, serverTime: now() });
+        const pend = (store.pendingResults || {})[conn.playerId];
+        if (pend) {
+          send(conn, { t: "match_result_pending", result: pend,
+            serverTime: now() });
+          delete store.pendingResults[conn.playerId];
+          saveStore();
+        }
+        break;
+      }
+      const ap = joinRoom(conn, aroom);
+      ap.rejoinDeclined = false;
+      ap.background = false;
+      send(conn, matchResumedMsg(aroom, ap));
+      broadcastZone(aroom);
+      broadcastRoom(aroom, roomView(aroom));
+      adminLog("info", "rejoin accept uid " + conn.playerId +
+        " room " + aroom.code);
+      break;
+    }
+    case "rejoin_decline": {
+      /* Popup NO: lobby me rahega, offer dobara nahi aayega.
+         Character match me khada rahega (zone/bot damage lag
+         sakta hai), result pending result se milega. */
+      const droom = findRejoinRoom(conn.playerId, m.code);
+      if (droom && droom.players.has(conn.playerId)) {
+        droom.players.get(conn.playerId).rejoinDeclined = true;
+        adminLog("info", "rejoin decline uid " + conn.playerId +
+          " room " + droom.code);
+      }
+      send(conn, { t: "rejoin_declined", serverTime: now() });
+      break;
+    }
+    case "match_resync": {
+      if (!room || !me) {
+        const pend = (store.pendingResults || {})[conn.playerId];
+        if (pend) {
+          send(conn, { t: "match_result_pending",
+            result: pend, serverTime: now() });
+          delete store.pendingResults[conn.playerId];
+          saveStore();
+        }
+        break;
+      }
+      if (room.phase === "finished" || me.recordedResult) {
+        send(conn, { t: "match_result_pending",
+          result: me.recordedResult ||
+            (store.pendingResults || {})[me.id] || null,
+          finished: room.phase === "finished",
+          serverTime: now() });
+      } else {
+        send(conn, matchResumedMsg(room, me));
+        broadcastZone(room);
+      }
+      break;
+    }
     case "state": {
       if (!room || !me || !rateOk(conn, "state", 30)) break;
+      me.background = false;
       me.x = num(m.x, -4000, 4000); me.y = num(m.y, -50, 600);
       me.z = num(m.z, -4000, 4000); me.hasPos = true;
       me.botSquadAlive = Math.max(0, Math.min(3, m.squad | 0));
+      me.yaw = num(m.yaw, -10, 10);
+      me.weapon = String(m.weapon || "").slice(0, 20);
+      me.stance = String(m.stance || "stand").slice(0, 10);
+      me.drop = String(m.drop || "").slice(0, 8);
       broadcastRoom(room, {
         t: "peer_state", id: conn.playerId,
         x: me.x, y: me.y, z: me.z,
         yaw: num(m.yaw, -10, 10), pitch: num(m.pitch, -2, 2),
         hp: Math.round(me.hp), knocked: !!me.knocked,
-        bleed: Math.max(0, Math.round(me.bleed || 0)),
+        bleed: Math.max(0, Math.round((me.bleed || 0) * 10) / 10),
+        knockCount: me.knockCount | 0,
         weapon: String(m.weapon || "").slice(0, 20),
         stance: String(m.stance || "stand").slice(0, 10),
         alive: me.alive, veh: !!m.veh, swim: !!m.swim,
@@ -4133,6 +5321,8 @@ function handle(conn, m) {
           room.phase === "finished") break;
       const cause = String(m.cause || "shot").slice(0, 16);
       me.lastAttackerName = String(m.attacker || cause).slice(0, 24);
+      /* Asal cap neeche cause ke hisaab se lagti hai
+         (bot goli 11.48). */
       let dmg = num(m.dmg, 0, 200);
       if (cause === "zone") {
         const z = zoneStateAt(room);
@@ -4147,8 +5337,15 @@ function handle(conn, m) {
         dmg = Math.min(dmg, allowed);
         me.lastZoneDamageAt = now();
         if (dmg <= 0) break;
+      } else if (cause === "shot") {
+        /* Bot goli (31 Dec 2026): pehle 13-23, ab aadhi
+           6.56-11.48 — cap 11.48, banduk/headshot jo bhi
+           ho. Purana client zyada bheje to yahi katega. */
+        /* TEST mode me cap 0: bot goli ka damage bilkul nahi. */
+        if (botTestMode()) break;
+        dmg = Math.min(dmg, botBulletDamageCap() + 0.01);
       } else {
-        const caps = { shot: 60, melee: 170, grenade: 190,
+        const caps = { melee: 170, grenade: 190,
           fall: 200, vehicle: 120, horse: 80 };
         dmg = Math.min(dmg, caps[cause] || 60);
       }
@@ -4157,7 +5354,7 @@ function handle(conn, m) {
         ["shot", "melee", "grenade"].includes(cause)
         ? room.players.get(me.lastHitBy) : null;
       applyDamage(room, me, dmg, recentKiller, cause,
-        String(m.weapon || "").slice(0, 20), false,
+        String(m.weapon || "").slice(0, 20), !!m.head,
         (m.x != null && m.z != null)
           ? { x: num(m.x, -4000, 4000), z: num(m.z, -4000, 4000) }
           : null);
@@ -4208,6 +5405,24 @@ function handle(conn, m) {
       const killer = me.lastHitBy ? room.players.get(me.lastHitBy) : null;
       killPlayer(room, me, killer,
         String(m.cause || "shot").slice(0, 16),
+        String(m.weapon || "").slice(0, 20));
+      break;
+    }
+    case "give_up": {
+      /* GIVE UP (owner 30 Dec 2026): knocked player khud haar
+         maan le to turant death — bleed-out ka intezaar nahi.
+         Sirf knocked haalat me chalega (khada player isse khud
+         ko nahi maar sakta), TDM me knock hota hi nahi.
+         Kill credit usi ko jisne knock kiya (lastHitBy), taaki
+         ERASED BY / kill feed sahi naam dikhaye. Death ke baad
+         wahi player_died broadcast jata hai jo bleed-out par
+         jata hai — client death/result ya spectate choice
+         khud dikha dega. */
+      if (!room || !me || !me.alive || !me.knocked) break;
+      if (room.mode === "tdm" || room.phase === "finished" ||
+          room.phase === "spawn_island") break;
+      const killer = me.lastHitBy ? room.players.get(me.lastHitBy) : null;
+      killPlayer(room, me, killer, "give_up",
         String(m.weapon || "").slice(0, 20));
       break;
     }
@@ -4461,24 +5676,17 @@ function onDisconnect(conn) {
   const room = conn.room;
   if (room) {
     const p = room.players.get(conn.playerId);
-    if (p && room.started && p.alive) {
-      /* grace window: network drop / app restart rejoins the
-         same match with server hp/knocked intact */
+    if (p && room.started && room.phase !== "finished") {
+      /* Disconnect/app band (owner 30 Dec): character match
+         me khada rahega, turant death nahi. Zone/bot damage
+         lag sakta hai, match winner tak chalega. Wapas aane
+         par haalat ya result milega (match_resumed/pending).
+         Pehle 120s grace ke baad kill ho jata tha. */
+      p.background = true;
+      p.offlineSince = now();
       broadcastRoom(room, roomView(room));
-      p.graceTimer = setTimeout(() => {
-        if (!clients.has(conn.playerId) &&
-            room.players.has(conn.playerId)) {
-          killPlayer(room, p, null, "DISCONNECTED");
-          room.players.delete(conn.playerId);
-          if (room.players.size === 0) { rooms.delete(room.code);
-            adminLog("info", "room " + room.code + " ended (empty)"); }
-          else {
-            if (room.hostId === conn.playerId)
-              room.hostId = room.players.keys().next().value;
-            broadcastRoom(room, roomView(room));
-          }
-        }
-      }, GRACE_MS);
+      adminLog("info", "room " + room.code + " player " +
+        conn.playerId + " offline, character stays in match");
     } else {
       leaveRoom(conn, true);
     }
@@ -4616,7 +5824,9 @@ function realStatsView(uid) {
     surviveMin: num(st.surviveMin),
     squadMatches: num(st.squadMatches),
     rifleKills: num(st.rifleKills), dmRounds: num(st.dmRounds),
-    logins: num(st.logins), rankPoints: num(st.rankPoints),
+    logins: num(st.logins),
+    rankPoints: Math.max(0, num(st.rankPoints)),
+    rank: RankSystem.rankInfo(st.rankPoints).name,
     coins: bal.coins, granite: bal.granite, sCoins: bal.granite,
     balance: bal, balances: bal,
     stats: { matches: num(st.matches), wins: num(st.wins),
@@ -4627,7 +5837,8 @@ function realStatsView(uid) {
       rifleKills: num(st.rifleKills), top10: num(st.top10),
       dmRounds: num(st.dmRounds), logins: num(st.logins),
       xp: num(st.xp), level: num(st.level) || 1,
-      rankPoints: num(st.rankPoints) } };
+      rankPoints: Math.max(0, num(st.rankPoints)),
+      rank: RankSystem.rankInfo(st.rankPoints).name } };
 }
 function failuresView() {
   return {
@@ -4666,7 +5877,8 @@ function adminStats() {
       const cap = modeCapacity(room.mode);
       const real = Math.min(cap, room.players.size);
       real_players_in_matches += real;
-      bots_in_matches += Math.max(0, cap - real);
+      bots_in_matches += room.bots ? botsAlive(room)
+        : Math.max(0, cap - real);
     } else if (!room.started && room.kind === "match")
       matches_waiting++;
   });
@@ -7852,7 +9064,8 @@ function onCred(r){
       sendJson(res, { ok: true,
         registered: Object.keys(store.fcmTokens).length,
         queued: (store.pushQueue || []).filter((x) => !x.sent).length,
-        online: clients.size });
+        online: clients.size,
+        fcmConfigured: Fcm.configured() });
       return;
     }
     if (req.method === "POST") {
@@ -7888,6 +9101,7 @@ function onCred(r){
           name: target ? ((tAcc && (tAcc.name || tAcc.username)) ||
             (store.players[target] || {}).name || null) : null,
           queued, onlineNotified,
+          fcmConfigured: Fcm.configured(),
           registered: Object.keys(store.fcmTokens).length });
       });
       return;

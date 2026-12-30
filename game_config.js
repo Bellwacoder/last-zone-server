@@ -27,7 +27,7 @@ const SECTIONS = ["missions", "storeSale", "granitePacks",
   "loadingTips", "modes", "welcome", "nameChange",
   "scheduledMails", "features", "vehicleStats", "character",
   "grenade", "referral", "matchmaking", "spawnIsland", "xpCurve",
-  "emoteStore"];
+  "emoteStore", "leavePenalty", "socialLinks"];
 
 function clone(v) { return JSON.parse(JSON.stringify(v)); }
 
@@ -74,7 +74,14 @@ function defaultGameConfig() {
     matchReward: { win_coins: 270, win_xp: 150, kill_coins: 20,
       kill_xp: 10, top10_coins: 80, top10_xp: 50,
       participation_coins: 50, participation_xp: 30 },
-    rank: { win_points: 0, kill_points: 0, top10_points: 0,
+    /* Rank points (owner 31 Dec 2026): Ranked Classic me
+       placement + kills se points badhte/ghat-te hain, rank
+       Rookie I .. Legend III -> CLIFF KING (rank_system.js).
+       #1 +50, #2-5 +35, #6-10 +25, #11-25 +12, #26-50 -5,
+       #51-75 -12, #76-100 -20, har kill +3. Admin se badle. */
+    rank: { win_points: 50, kill_points: 3, top5_points: 35,
+      top10_points: 25, top25_points: 12, mid_points: -5,
+      low_points: -12, bottom_points: -20,
       season_end: null, reset_requested: false },
     weapons: {
       ak47: { damage: 98, fire_rate: 9.09, mag_size: 30, reload_time: 1.6 },
@@ -116,6 +123,13 @@ function defaultGameConfig() {
       attachment_scale: 1, scope_scale: 1, sniper_scale: 1 },
     banner: { enabled: false, image_url: "", title: "",
       subtitle: "", action: "none" },
+    /* Social links (owner order 31 Dec 2026): Settings
+       PRIVACY & SOCIAL ke Instagram/YouTube/Discord/Website
+       logo inhi par khulte hain. Admin app Social Links se
+       edit hota hai; khali = game me COMING SOON. Website
+       default asal Blogger page hai. */
+    socialLinks: { instagram: "", youtube: "", discord: "",
+      website: "https://grenyteclifffall.blogspot.com/" },
     loadingTips: [
       "Land away from the plane path for safer loot.",
       "Headshots deal extra damage.",
@@ -137,7 +151,15 @@ function defaultGameConfig() {
     referral: { enabled: false, inviter_coins: 0, invitee_coins: 0 },
     matchmaking: { wait_min_sec: 10, wait_max_sec: 13,
       max_timer_min: 5 },
-    spawnIsland: { timer_sec: 30 }
+    spawnIsland: { timer_sec: 30 },
+    /* Early leaver penalty (owner 30 Dec 2026, PUBG/Free Fire
+       jaisa): merit kata, ranked points kate, coin/XP sirf
+       participation ka hissa, baar-baar par ranked cooldown.
+       Admin se edit hota hai. */
+    leavePenalty: { merit_max: 100, merit_deduct: 5,
+      ranked_points_deduct: 25, reward_scale_percent: 50,
+      strike_window_hours: 24, cooldown_2nd_min: 10,
+      cooldown_3rd_min: 30, cooldown_max_min: 120 }
   };
 }
 
@@ -251,9 +273,14 @@ const FLAT_SPECS = {
   matchReward: { win_coins: COINS, win_xp: XP, kill_coins: COINS,
     kill_xp: XP, top10_coins: COINS, top10_xp: XP,
     participation_coins: COINS, participation_xp: XP },
-  rank: { win_points: ["int", 0, 100000],
-    kill_points: ["int", 0, 100000],
-    top10_points: ["int", 0, 100000],
+  rank: { win_points: ["int", -100000, 100000],
+    kill_points: ["int", -100000, 100000],
+    top5_points: ["int", -100000, 100000],
+    top10_points: ["int", -100000, 100000],
+    top25_points: ["int", -100000, 100000],
+    mid_points: ["int", -100000, 100000],
+    low_points: ["int", -100000, 100000],
+    bottom_points: ["int", -100000, 100000],
     season_end: ["date"], reset_requested: ["bool"] },
   heal: { bandage: ["num", 0, 1000], bandage_max: ["num", 0, 1000],
     first_aid: ["num", 0, 1000], medikit: ["num", 0, 1000],
@@ -262,7 +289,10 @@ const FLAT_SPECS = {
   zone: { time_scale: ["num", 0.1, 10], damage_scale: SCALE },
   airdrop: { count: ["int", 0, 20],
     first_delay_sec: ["num", 0, 3600], loot_tier: ["int", 1, 5] },
-  bots: { difficulty: ["enum", ["easy", "normal", "hard", "pro"]],
+  /* "test" (owner 31 Dec 2026): bot fire nahi karega,
+     sirf map par ghumega — Admin Bot level me TEST chip. */
+  bots: { difficulty: ["enum",
+      ["easy", "normal", "hard", "pro", "test"]],
     count: ["int", 0, 99], damage_scale: SCALE },
   spawns: { vehicles: ["int", 0, 200], horses: ["int", 0, 100] },
   loot: { gun_scale: SCALE, ammo_scale: SCALE, supply_scale: SCALE,
@@ -271,6 +301,8 @@ const FLAT_SPECS = {
   banner: { enabled: ["bool"], image_url: ["url"],
     title: ["str", 120, true], subtitle: ["str", 300, true],
     action: ["enum", ["none", "store", "event", "pass"]] },
+  socialLinks: { instagram: ["url"], youtube: ["url"],
+    discord: ["url"], website: ["url"] },
   modes: { classic: ["bool"], tdm: ["bool"], map_island: ["bool"] },
   welcome: { coins: COINS, granite: GRANITE, item_id: ["itemid"] },
   nameChange: { price_granite: COINS },
@@ -291,7 +323,15 @@ const FLAT_SPECS = {
     invitee_coins: COINS },
   spawnIsland: { timer_sec: ["num", 5, 120] },
   xpCurve: { base: ["int", 1, 100000], growth: ["int", 0, 100000],
-    max_level: ["int", 1, 1000] }
+    max_level: ["int", 1, 1000] },
+  leavePenalty: { merit_max: ["int", 1, 10000],
+    merit_deduct: ["int", 0, 10000],
+    ranked_points_deduct: ["int", 0, 100000],
+    reward_scale_percent: ["int", 0, 100],
+    strike_window_hours: ["int", 1, 720],
+    cooldown_2nd_min: ["int", 0, 10080],
+    cooldown_3rd_min: ["int", 0, 10080],
+    cooldown_max_min: ["int", 0, 10080] }
 };
 
 function validateMissions(v) {
@@ -480,7 +520,30 @@ function validateMatchmaking(v) {
     return err("matchmaking.max_timer_min too small for wait_min_sec");
   return r;
 }
+/* Rank (31 Dec 2026): purana stored/Admin config jisme naye
+   placement field (top5/top25/mid/low/bottom) nahi hain, woh
+   default se bhar jayenge — purana Admin app save fail nahi
+   hoga. Purane hollow default (win/kill/top10 teeno 0) asal
+   default se badal jayenge, warna rank kabhi badhega hi nahi. */
+function validateRank(v) {
+  if (!isObj(v)) return err("rank: object required");
+  const d = defaultGameConfig().rank;
+  const filled = Object.assign({}, d, v);
+  if (!filled.win_points && !filled.kill_points &&
+      !filled.top10_points) {
+    filled.win_points = d.win_points;
+    filled.kill_points = d.kill_points;
+    filled.top5_points = d.top5_points;
+    filled.top10_points = d.top10_points;
+    filled.top25_points = d.top25_points;
+    filled.mid_points = d.mid_points;
+    filled.low_points = d.low_points;
+    filled.bottom_points = d.bottom_points;
+  }
+  return flatSection(filled, FLAT_SPECS.rank, "rank");
+}
 const VALIDATORS = {
+  rank: validateRank,
   missions: validateMissions,
   storeSale: validateStoreSale,
   granitePacks: validateGranitePacks,
