@@ -11,7 +11,7 @@
    - heal: loot_table.gd HEALTH; grenade: grenade_system.gd
    - granitePacks: s_currency.gd packs + bonus tab
    - airdrop 4/match first at 75s (match.gd AIRDROP_TIMES),
-     bots 69 (kul 70), spawns vehicles 30-40 (mid 35) / horses 8
+     bots 69 (Classic kul 70; Quick 40/Longshot 30 mode cap se), spawns vehicles 30-40 (mid 35) / horses 8
    - matchReward/rank: server match_result formula mapped to
      schema (participation 50 coins, kill 20, win 200 ~ old
      placement term at #1, top10 100; rank kill 10, win 100,
@@ -548,9 +548,11 @@ function validateRank(v) {
   }
   return flatSection(filled, FLAT_SPECS.rank, "rank");
 }
-/* Bots (31 Dec shaam, kul 70): purana stored/Admin count 99
-   aaye to error ki jagah 69 clamp — difficulty/damage_scale
-   bache rahein, kul 70 se upar kabhi nahi. */
+/* Bots (31 Dec shaam Classic kul 70; raat Quick 40 /
+   Longshot 30 alag): bots.count Classic ki had hai (69),
+   Quick/Longshot me client+server mode ke kul par bot
+   rokte hain. Purana stored/Admin count 99 aaye to error
+   ki jagah 69 clamp — difficulty/damage_scale bache. */
 function validateBots(v) {
   if (!isObj(v)) return err("bots: object required");
   const filled = Object.assign({}, v);

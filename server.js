@@ -76,7 +76,7 @@ const DATA_FILE = process.env.DATA_FILE ||
     : path.join(__dirname, "data-" + ROLE + ".json"));
 const MAX_ROOM = 4; /* one squad */
 const GRACE_MS = 120000; /* reconnect window mid-match (network drop) */
-const VERSION = "2.20.0";
+const VERSION = "2.22.0";
 /* Knockdown bleed-out (owner 30 Dec 2026): PUBG Mobile rate —
    1st knock 120s, 2nd 77s, 3rd 50s, 4th 35s, 5th+ 21s.
    Client knock_bleed.gd me wahi table hai; bleed = bacha samay
@@ -93,7 +93,7 @@ function startKnock(e) {
   e.bleed = knockBleedSeconds(e.knockCount);
 }
 const CAPS = ["auth", "cloud", "authdmg", "party", "voice", "google", "reset", "admin", "messages", "worldchat", "redeem", "catalog", "control", "events", "bans", "mailbox", "matchmaking70", "store", "missions", "pass", "leaderboard", "spectate", "avatar", "fcm", "servermode", "passconfig", "gameconfig", "suspend", "gaminguid", "matchmakingpool", "billboard", "adminstats", "lobbymusic", "mailinbox", "frienddm", "giftcoins", "matchhistory", "equippedsync", "tdm4v4", "rankedflag", "anticheat", "zoneauth", "communitychat", "contentupdate", "matchsim",
-  "earlyleaver", "merit", "rejoinpopup", "fcmpush", "sociallinks", "rejoinleaderboard", "ranksystem", "rankrewards", "offlinepush", "teammateinspect", "newmaplaunch", "match70"];
+  "earlyleaver", "merit", "rejoinpopup", "fcmpush", "sociallinks", "rejoinleaderboard", "ranksystem", "rankrewards", "offlinepush", "teammateinspect", "newmaplaunch", "match70", "modecounts", "weaponswap", "zonefix"];
 const MODES = ["classic", "quick", "longshot", "tdm"];
 const MAPS = ["last", "desert", "snow", "small", "volcano"];
 const SESSION_MS = 180 * 24 * 3600 * 1000;
@@ -670,10 +670,27 @@ const TDM_TARGET = 40;       /* first to 40 kills (owner 29 Dec) */
 const TDM_DURATION_SEC = 600; /* 10 minute max */
 function tdmTimeLeft(room){ if(!room||room.mode!=="tdm"||!room.startedAt) return TDM_DURATION_SEC; return Math.max(0, TDM_DURATION_SEC - Math.floor((now()-room.startedAt)/1000)); }
 function armTdmTimer(room){ if(room.mode!=="tdm") return; if(room.tdmTimer) clearTimeout(room.tdmTimer); room.tdmTimer=setTimeout(()=>{ if(room.phase==="finished"||!room.started) return; const b=room.tdmScore.blue, r=room.tdmScore.red; finishTdm(room, b===r?"draw":(b>r?"blue":"red")); }, Math.max(0, tdmTimeLeft(room))*1000); if(room.tdmTimer.unref) room.tdmTimer.unref(); }
+/* Har mode me bande alag (boss order 31 Dec 2026 raat:
+   OTHERS ke Longshot/Quick me bande kam, har mode me same
+   bande zaroori nahi): Classic Ranked/Unranked 70, Quick
+   40, Longshot 30 (sniper), TDM 8 (4v4). Kul = real +
+   bots fill gap (1 real par 69/39/29/7 bot). Matchmaking
+   capacity, botFill, server sim bots, aliveTotal,
+   placement clamp, admin match list — sab yahi ek hisaab
+   padhte hain. Client game_state.mode_capacity mirror. */
+const MODE_CAPACITY = { classic: 70, quick: 40,
+  longshot: 30, tdm: TDM_CAPACITY };
 function modeCapacity(mode) {
-  return mode === "tdm" ? TDM_CAPACITY : MATCH_CAPACITY_LATE;
+  return MODE_CAPACITY[mode] || MODE_CAPACITY.classic;
 }
-const MATCH_CAPACITY_LATE = 70; /* Classic kul 70: real + bots fill (owner 31 Dec shaam) */
+/* Collecting threshold = mode ke kul ka aadha (Classic 35,
+   Quick 20, Longshot 15): itne ya zyada real hon to pool
+   arrivals shaant hone tak rukta hai. TDM me purana
+   vyavhaar (threshold cap se upar, window par start). */
+function collectThreshold(mode) {
+  return mode === "tdm" ? 35
+    : Math.ceil(modeCapacity(mode) / 2);
+}
 function poolKey(mode, ranked, map) {
   return mode + "|" + (ranked ? "ranked" : "unranked") + "|" + map;
 }
@@ -699,7 +716,13 @@ function setPhase(room, phase) {
 }
 /* Zone schedule client zone_system.gd jaisa hi, par faisla server
    ka: centers seed se server banata hai, har 2s broadcast, client
-   sirf dikhata hai. Quick = chhota start circle + aadha samay. */
+   sirf dikhata hai. Quick = aadha samay + chhota agla circle,
+   par shuru ka circle har mode me poora map dhakta hai (1550m).
+   Pehle Quick shuru 950m tha: south island / door ki building
+   (centre se 1377m tak, 15 building) match shuru se hi zone ke
+   bahar thi — roof par utarte hi bina neeli deewar dikhe health
+   ghatta tha, result ERASED BY ZONE (boss report 31 Dec raat,
+   "zone to yahan par tha bhi nahi"). */
 const ZONE_RADII = [950, 620, 410, 270, 170, 100, 55, 18];
 const ZONE_WAITS = [205, 140, 115, 95, 75, 55, 40, 25];
 const ZONE_SHRINKS = [170, 145, 120, 100, 80, 60, 45, 30];
@@ -715,7 +738,7 @@ function zonePlan(room) {
   };
   const quick = room.mode === "quick";
   let center = { x: 0, z: 0 };
-  let radius = quick ? 950 : 1550;
+  let radius = 1550; /* shuru me sab building andar, har mode */
   const steps = [];
   for (let i = 0; i < 8; i++) {
     const nr = quick ? Math.round(ZONE_RADII[i] * 0.7) : ZONE_RADII[i];
@@ -1160,7 +1183,8 @@ function recordMatchResult(room, p, opts) {
     merit: st.merit, earlyLeaves: st.earlyLeaves,
     rankedBanUntil: st.rankedBanUntil || 0,
     cooldownMin: penalty ? penalty.cooldownMin : 0,
-    killerName: p.lastAttackerName || "",
+    killerName: attackerLabel(p, p.lastDamageCause),
+    cause: p.lastDamageCause || "",
     winnerName: room.winnerName || null,
     at: Math.floor(now() / 1000) };
   p.recordedResult = result;
@@ -1281,8 +1305,14 @@ function tickMatchSimStep(room, dt) {
       if (!p.alive || !p.hasPos) return;
       const afk = p.background || !clients.has(p.id);
       if (!afk) return;
+      /* Hawa me (plane/dive/chute) zone damage nahi — asal
+         client bhi sirf zameen par lagata hai. Background
+         plane wala purani jagah par zone se nahi marega. */
+      if (p.drop === "plane" || p.drop === "dive" ||
+          p.drop === "chute") return;
       if (Math.hypot(p.x - z.x, p.z - z.z) > z.r) {
         p.lastAttackerName = "ZONE";
+        p.lastDamageCause = "zone";
         applyDamage(room, p, z.dps * dt, null, "zone", "",
           false, { x: p.x, z: p.z });
       }
@@ -1340,6 +1370,8 @@ function tickMatchSimStep(room, dt) {
       }
       room.players.forEach((p) => {
         if (!p.alive || !p.hasPos || p.knocked) return;
+        if (p.drop === "plane" || p.drop === "dive" ||
+            p.drop === "chute") return; /* hawa me goli nahi */
         if (squadKeyOf(room, p.squad, p.team) ===
             squadKeyOf(room, b.squad, b.team)) return;
         const afk = p.background || !clients.has(p.id);
@@ -1372,6 +1404,7 @@ function tickMatchSimStep(room, dt) {
         const attacker = p._simAttacker || "";
         p._simDmg = 0;
         p.lastAttackerName = attacker;
+        p.lastDamageCause = "shot";
         applyDamage(room, p, dmg, null, "shot", "ak47",
           false, { x: p.x, z: p.z });
       }
@@ -1401,7 +1434,7 @@ function tickMatchSimStep(room, dt) {
             bestKey) killBot(room, b, "ZONE", "zone");
       room.players.forEach((p) => {
         if (p.alive && squadKeyOf(room, p.squad, p.team) !==
-            bestKey) killPlayer(room, p, null, "ZONE", "");
+            bestKey) killPlayer(room, p, null, "", "");
       });
     }
     checkMatchWinner(room);
@@ -1498,6 +1531,20 @@ function matchCelebrating(room) {
      me koi damage/death nahi (owner 29 Dec). */
   return room.phase === "finished" || !!room.winnerId;
 }
+/* Death/damage label sach rakho (31 Dec raat zone bug):
+   "ZONE" sirf tab jab asal cause zone ho. Bleed-out/give-up
+   par knock karne wale ka naam (credit usi ko), naam na ho
+   to khaali — client sirf "ERASED" dikhayega, galat ZONE
+   nahi. Purana chhota "zone" naam bhi ZONE banega sirf
+   zone cause par, warna hata diya jayega. */
+function attackerLabel(victim, cause) {
+  if (cause === "zone" || cause === "ZONE") return "ZONE";
+  const name = String((victim && victim.lastAttackerName) || "");
+  if (!name || name === "zone" || name === "ZONE" ||
+      name === "BLEED OUT" || name === "LEFT" ||
+      name === "give_up" || name === "unknown") return "";
+  return name;
+}
 function killPlayer(room, victim, killer, cause, weapon) {
   if (!victim.alive || matchCelebrating(room)) return;
   const aliveBefore = aliveTotal(room);
@@ -1531,8 +1578,8 @@ function killPlayer(room, victim, killer, cause, weapon) {
   broadcastRoom(room, {
     t: "player_died", id: victim.id, name: victim.name,
     killerId: killer ? killer.id : null,
-    killerName: killer ? killer.name : (victim.lastAttackerName ||
-      cause || "ZONE"),
+    killerName: killer ? killer.name :
+      attackerLabel(victim, cause),
     cause: cause || "shot", weapon: weapon || "",
     alive: aliveLeft, placement, mode: room.mode,
     ranked: !!room.ranked, team: victim.team || null,
@@ -1621,6 +1668,7 @@ function applyDamage(room, victim, dmg, killer, cause, weapon, head, fromPos) {
      11.48), ye 200 sirf aakhri guard hai. */
   dmg = Math.max(0, Math.min(200, Number(dmg) || 0));
   if (dmg <= 0) return;
+  victim.lastDamageCause = cause || "shot";
   if (killer && killer.id !== victim.id) {
     killer.damageDealt = (killer.damageDealt || 0) +
       Math.min(dmg, Math.max(victim.hp, 0) +
@@ -1633,7 +1681,8 @@ function applyDamage(room, victim, dmg, killer, cause, weapon, head, fromPos) {
     dmg: Math.round(dmg), head: !!head, weapon: weapon || "",
     cause: cause || "shot",
     fromId: killer ? killer.id : null,
-    fromName: killer ? killer.name : (victim.lastAttackerName || cause || ""),
+    fromName: killer ? killer.name :
+      attackerLabel(victim, cause),
     x: fromPos ? fromPos.x : null, z: fromPos ? fromPos.z : null
   };
   if (victim.knocked) {
@@ -1833,7 +1882,8 @@ function matchResumedMsg(room, me) {
     aliveTotal: aliveTotal(room), botsAlive: botsAlive(room),
     finished: room.phase === "finished",
     myPlacement: me.placement || null,
-    killerName: me.lastAttackerName || "",
+    killerName: attackerLabel(me, me.lastDamageCause),
+    cause: me.lastDamageCause || "",
     winnerName: room.winnerName || null,
     result: me.recordedResult ||
       (store.pendingResults || {})[me.id] || null,
@@ -2225,12 +2275,13 @@ async function handleAuth(conn, m) {
    - Balance + owned items server par (dusre phone par milein).
    - Leaderboard, friend search, spectate, avatar, FCM token.
    ============================================================ */
-const MATCH_CAPACITY = 70;
+const MATCH_CAPACITY = 70; /* Classic kul; baaki mode MODE_CAPACITY me */
 /* env override (tests): fixed initial pool wait in ms.
    Production: game config matchmaking wait_min/max_sec. */
 const MATCH_WAIT_MS = process.env.MATCH_WAIT_MS
   ? parseInt(process.env.MATCH_WAIT_MS, 10) : null;
-const MATCH_COLLECT_THRESHOLD = 35; /* kul 70 ka aadha */
+/* Collecting threshold mode hisaab se collectThreshold() me
+   hai (Classic 35, Quick 20, Longshot 15). */
 const matchQueue = []; /* {uids:[], mode, map, at} party groups */
 const waitingMatches = new Map(); /* mode -> room */
 function v27Store() {
@@ -3305,7 +3356,9 @@ function startMatchRoom(room) {
   room.startAt = now() + 7000;
   const list = [...room.players.values()].filter((pp) => clients.has(pp.id));
   room.startedWith = list.length;
-  /* Squad/team: party group saath. BR squad 0..17 (70/4); TDM blue pehle
+  /* Squad/team: party group saath. BR squad 4-4 ke (Classic
+     70 = 17 squad + 2, Quick 40 = 10, Longshot 30 = 7 + 2);
+     TDM blue pehle
      4 (group poora fit ho tabhi), baaki red — party tootti nahi. */
   const groups = room.groups && room.groups.length
     ? room.groups : list.map((pp) => [pp.id]);
@@ -3381,11 +3434,12 @@ function bumpPeriod(uid, base, n) {
 }
 /* Matchmaking pool (owner logic): first join opens pool with
    random wait_min..wait_max sec window (default 10-13s). Few
-   players (<35) at window end -> start, bots fill to 70.
-   Many players (>=35): keep collecting while arrivals are
-   active; start when full (70), or arrivals quiet for one
-   initial-window length, or hard cap max_timer_min (default
-   5 min) from first join — whichever first. */
+   players (mode ke kul ke aadhe se kam: Classic <35, Quick
+   <20, Longshot <15) at window end -> start, bots fill to
+   mode capacity (70/40/30/8). Many players: keep collecting
+   while arrivals are active; start when full, or arrivals
+   quiet for one initial-window length, or hard cap
+   max_timer_min (default 5 min) from first join. */
 function matchmakingConfig() {
   const c = gameConfig().matchmaking || {};
   return {
@@ -3420,7 +3474,7 @@ function schedulePoolTimer(room) {
   }
   const t = now();
   let wakeAt;
-  if (room.players.size >= MATCH_COLLECT_THRESHOLD) {
+  if (room.players.size >= collectThreshold(room.mode)) {
     /* collecting: quiet period = initial window length */
     wakeAt = Math.min(room.poolDeadlineAt,
       Math.max(t + 50, room.poolLastJoinAt + room.poolWaitMs));
@@ -3439,7 +3493,7 @@ function poolTimerFired(room) {
   const t = now();
   if (room.players.size >= modeCapacity(room.mode) ||
       t >= room.poolDeadlineAt) { startMatchRoom(room); return; }
-  if (room.players.size >= MATCH_COLLECT_THRESHOLD &&
+  if (room.players.size >= collectThreshold(room.mode) &&
       t - room.poolLastJoinAt < room.poolWaitMs) {
     schedulePoolTimer(room); queueBroadcast(room); return;
   }
@@ -3513,7 +3567,7 @@ function lateJoinMatch(conn, room, party) {
       zone: zoneStateAt(room),
       spawn_left_sec: spawnLeftSec, players });
   }
-  /* Baaki clients: naya asli player = ek bot kam, kul 70 hi. */
+  /* Baaki clients: naya asli player = ek bot kam, kul mode wala hi. */
   broadcastRoom(room, { t: "player_joined", code: room.code,
     players: players.filter((pl) =>
       joined.some((j) => j.id === pl.id)),
@@ -3648,7 +3702,11 @@ function findMatch(conn, m) {
 const MATCH_EVENT_KINDS = ["loot_taken", "tdm_point",
   "vehicle_enter", "vehicle_leave",
   "vehicle_state", "horse_enter", "horse_leave", "horse_state",
-  "airdrop", "grenade", "emote", "map_pin2", "door", "crate_open"];
+  "airdrop", "grenade", "emote", "map_pin2", "door", "crate_open",
+  /* Gun exchange bhaagte hue (owner 31 Dec 2026): dusre
+     player par swap clip dikhane ka relay. Position slow
+     state se khud sync hoti hai, ye sirf animation hai. */
+  "weapon_swap"];
 function handleV27(conn, m, room, me) {
   const uid = conn.playerId;
   switch (m.t) {
@@ -5388,7 +5446,12 @@ function handle(conn, m) {
       if (room.phase === "spawn_island" ||
           room.phase === "finished") break;
       const cause = String(m.cause || "shot").slice(0, 16);
-      me.lastAttackerName = String(m.attacker || cause).slice(0, 24);
+      /* Attacker yahan NAHI likho (31 Dec raat zone bug):
+         zone ke andar wala damage neeche reject hota hai, par
+         pehle yahi line lastAttackerName="zone" kar deti thi —
+         baad me kisi aur wajah se marne par bhi result me
+         ERASED BY ZONE aata tha jabki zone wahan tha hi nahi.
+         Attacker sirf asal damage lagne par likha jayega. */
       /* Asal cap neeche cause ke hisaab se lagti hai
          (bot goli 11.48). */
       let dmg = num(m.dmg, 0, 200);
@@ -5421,6 +5484,12 @@ function handle(conn, m) {
         now() - me.lastHitAt < 10000 &&
         ["shot", "melee", "grenade"].includes(cause)
         ? room.players.get(me.lastHitBy) : null;
+      if (dmg > 0) {
+        const atk = String(m.attacker || "").slice(0, 24);
+        me.lastAttackerName = atk ||
+          (cause === "zone" ? "ZONE" : cause);
+        me.lastDamageCause = cause;
+      }
       applyDamage(room, me, dmg, recentKiller, cause,
         String(m.weapon || "").slice(0, 20), !!m.head,
         (m.x != null && m.z != null)
