@@ -130,6 +130,12 @@ function buildMessage(token, title, body) {
       data: { title, body },
       android: {
         priority: "HIGH",
+        /* Offline banda (owner 31 Dec 2026): phone ka internet band
+           ho to Google ye message 7 din tak rok kar rakhta hai,
+           phone wapas online aate hi tray me aa jata hai. App band/
+           kill ho tab bhi notification payload system tray me
+           dikhta hai, game khula hona zaroori nahi. */
+        ttl: "604800s",
         notification: {
           channel_id: "clifffall_default",
           sound: "default"

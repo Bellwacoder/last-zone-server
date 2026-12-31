@@ -76,7 +76,7 @@ const DATA_FILE = process.env.DATA_FILE ||
     : path.join(__dirname, "data-" + ROLE + ".json"));
 const MAX_ROOM = 4; /* one squad */
 const GRACE_MS = 120000; /* reconnect window mid-match (network drop) */
-const VERSION = "2.16.0";
+const VERSION = "2.17.0";
 /* Knockdown bleed-out (owner 30 Dec 2026): PUBG Mobile rate —
    1st knock 120s, 2nd 77s, 3rd 50s, 4th 35s, 5th+ 21s.
    Client knock_bleed.gd me wahi table hai; bleed = bacha samay
@@ -93,7 +93,7 @@ function startKnock(e) {
   e.bleed = knockBleedSeconds(e.knockCount);
 }
 const CAPS = ["auth", "cloud", "authdmg", "party", "voice", "google", "reset", "admin", "messages", "worldchat", "redeem", "catalog", "control", "events", "bans", "mailbox", "matchmaking100", "store", "missions", "pass", "leaderboard", "spectate", "avatar", "fcm", "servermode", "passconfig", "gameconfig", "suspend", "gaminguid", "matchmakingpool", "billboard", "adminstats", "lobbymusic", "mailinbox", "frienddm", "giftcoins", "matchhistory", "equippedsync", "tdm4v4", "rankedflag", "anticheat", "zoneauth", "communitychat", "contentupdate", "matchsim",
-  "earlyleaver", "merit", "rejoinpopup", "fcmpush", "sociallinks", "rejoinleaderboard", "ranksystem", "rankrewards"];
+  "earlyleaver", "merit", "rejoinpopup", "fcmpush", "sociallinks", "rejoinleaderboard", "ranksystem", "rankrewards", "offlinepush"];
 const MODES = ["classic", "quick", "longshot", "tdm"];
 const MAPS = ["last", "desert", "snow", "small", "volcano"];
 const SESSION_MS = 180 * 24 * 3600 * 1000;
@@ -4430,6 +4430,63 @@ function handleV27(conn, m, room, me) {
   return false;
 }
 
+/* Offline push (owner 31 Dec 2026): banda game me online na ho,
+   app band/kill ho, bas app phone me download + ek baar login
+   karke token register ho -- server ON ho to push FCM se seedha
+   phone tray me jana chahiye. Pehle do kami thi: (1) FCM fail/
+   credential na ho to entry queue me atki rehti thi, dobara
+   koshish kabhi nahi hoti thi; (2) admin jawab se pata nahi
+   chalta tha kitne offline bando tak gaya. Ab unsent entry
+   7 din tak retry hoti hai (server start par + har minute),
+   hamesha uid ke TAAZA token par (token badal gaya ho to bhi). */
+const PUSH_MAX_AGE_MS = 7 * 24 * 3600 * 1000;
+const _pushSending = new Set();
+function deliverPushEntry(entry) {
+  if (!entry || entry.sent || entry.done ||
+      _pushSending.has(entry)) return;
+  if (!Fcm.configured()) return; /* credential aate hi retry chalega */
+  if (now() - (entry.at || 0) > PUSH_MAX_AGE_MS) {
+    entry.expired = true; entry.done = true; saveStore(); return;
+  }
+  const rec = store.fcmTokens[entry.uid];
+  if (!rec || !rec.token) return; /* token hi nahi, kuch nahi hoga */
+  _pushSending.add(entry);
+  entry.attempts = (entry.attempts || 0) + 1;
+  Fcm.sendPush(rec.token, entry.title, entry.body).then((r) => {
+    if (r.ok) {
+      entry.sent = true;
+      entry.sentAt = now();
+      delete entry.error;
+    } else {
+      entry.error = r.errorCode || ("HTTP " + r.status);
+      if (r.invalidToken &&
+          store.fcmTokens[entry.uid] &&
+          store.fcmTokens[entry.uid].token === rec.token) {
+        delete store.fcmTokens[entry.uid];
+        entry.done = true; /* mara token, retry bekaar */
+        entry.expired = true;
+      }
+      adminLog("warn", "FCM push fail uid " + entry.uid + " " +
+        entry.error);
+    }
+    saveStore();
+  }).catch((e) => {
+    entry.error = String((e && e.message) || e).slice(0, 120);
+    adminLog("warn", "FCM push error uid " + entry.uid + " " +
+      entry.error);
+    saveStore();
+  }).finally(() => { _pushSending.delete(entry); });
+}
+function flushPushQueue() {
+  v27Store();
+  if (!Array.isArray(store.pushQueue)) return;
+  for (const entry of store.pushQueue)
+    if (entry && !entry.sent && !entry.done)
+      deliverPushEntry(entry);
+}
+setInterval(() => { try { flushPushQueue(); } catch (e) {} },
+  60000).unref();
+
 function pushNotify(uid, title, body) {
   v27Store();
   const rec = store.fcmTokens[uid];
@@ -4445,33 +4502,9 @@ function pushNotify(uid, title, body) {
       store.pushQueue = store.pushQueue.slice(-500);
     saveStore();
     queued = true;
-    /* Asal phone delivery (30 Dec 2026 fix): pehle queue ke aage
-       kuch hota hi nahi tha. Ab FCM HTTP v1 se bhejte hain jab
-       service account env me ho; na ho to entry queued rehti hai
-       aur admin jawab me fcmConfigured:false sach dikhta hai. */
-    if (Fcm.configured()) {
-      Fcm.sendPush(rec.token, title, body).then((r) => {
-        if (r.ok) {
-          entry.sent = true;
-          entry.sentAt = now();
-        } else {
-          entry.error = r.errorCode || ("HTTP " + r.status);
-          if (r.invalidToken &&
-              store.fcmTokens[uid] &&
-              store.fcmTokens[uid].token === rec.token) {
-            delete store.fcmTokens[uid];
-          }
-          adminLog("warn", "FCM push fail uid " + uid + " " +
-            entry.error);
-        }
-        saveStore();
-      }).catch((e) => {
-        entry.error = String((e && e.message) || e).slice(0, 120);
-        adminLog("warn", "FCM push error uid " + uid + " " +
-          entry.error);
-        saveStore();
-      });
-    }
+    /* Online ho ya offline, FCM hamesha jata hai: game khula ho
+       to service tray dikhata hai, band ho to system tray. */
+    deliverPushEntry(entry);
   }
   return { queued, online: !!c, fcmConfigured: Fcm.configured() };
 }
@@ -9063,8 +9096,13 @@ function onCred(r){
     if (req.method === "GET") {
       sendJson(res, { ok: true,
         registered: Object.keys(store.fcmTokens).length,
-        queued: (store.pushQueue || []).filter((x) => !x.sent).length,
+        queued: (store.pushQueue || [])
+          .filter((x) => !x.sent && !x.done).length,
         online: clients.size,
+        offlineRegistered: Object.keys(store.fcmTokens)
+          .filter((u) => !clients.has(u)).length,
+        delivery: Fcm.configured() ? "fcm"
+          : "queued_only_no_fcm_credential",
         fcmConfigured: Fcm.configured() });
       return;
     }
@@ -9101,6 +9139,10 @@ function onCred(r){
           name: target ? ((tAcc && (tAcc.name || tAcc.username)) ||
             (store.players[target] || {}).name || null) : null,
           queued, onlineNotified,
+          offlineQueued: uids.filter((u) => !clients.has(u) &&
+            store.fcmTokens[u]).length,
+          delivery: Fcm.configured() ? "fcm"
+            : "queued_only_no_fcm_credential",
           fcmConfigured: Fcm.configured(),
           registered: Object.keys(store.fcmTokens).length });
       });
@@ -9281,6 +9323,7 @@ server.listen(PORT, HOST, () => {
     " port " + PORT + " persistent " + (DATA_FILE.indexOf("/data") === 0) +
     " accounts " + Object.keys(store.accounts).length +
     " playersEver " + Object.keys(store.players).length);
+  try { flushPushQueue(); } catch (e) {} /* offline push retry */
   console.log(`LAST ZONE ${ROLE} server on ws://${HOST}:${PORT}  health http://${HOST}:${PORT}/health`);
   /* Admin writes (suspend/ban/messages/...) need ADMIN_TOKEN env on
      the host; without it every admin write returns 503. Warn loudly
