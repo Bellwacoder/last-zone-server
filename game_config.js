@@ -11,7 +11,7 @@
    - heal: loot_table.gd HEALTH; grenade: grenade_system.gd
    - granitePacks: s_currency.gd packs + bonus tab
    - airdrop 4/match first at 75s (match.gd AIRDROP_TIMES),
-     bots 99, spawns vehicles 30-40 (mid 35) / horses 8
+     bots 69 (kul 70), spawns vehicles 30-40 (mid 35) / horses 8
    - matchReward/rank: server match_result formula mapped to
      schema (participation 50 coins, kill 20, win 200 ~ old
      placement term at #1, top10 100; rank kill 10, win 100,
@@ -77,8 +77,9 @@ function defaultGameConfig() {
     /* Rank points (owner 31 Dec 2026): Ranked Classic me
        placement + kills se points badhte/ghat-te hain, rank
        Rookie I .. Legend III -> CLIFF KING (rank_system.js).
-       #1 +50, #2-5 +35, #6-10 +25, #11-25 +12, #26-50 -5,
-       #51-75 -12, #76-100 -20, har kill +3. Admin se badle. */
+       70 player field: #1 +50, #2-4 +35, #5-7 +25,
+       #8-18 +12, #19-35 -5, #36-53 -12, #54-70 -20,
+       har kill +3. Admin se badle. */
     rank: { win_points: 50, kill_points: 3, top5_points: 35,
       top10_points: 25, top25_points: 12, mid_points: -5,
       low_points: -12, bottom_points: -20,
@@ -117,7 +118,7 @@ function defaultGameConfig() {
       medikit: 200, painkiller_boost: 80, energy_boost: 20 },
     zone: { time_scale: 1, damage_scale: 1 },
     airdrop: { count: 4, first_delay_sec: 75, loot_tier: 1 },
-    bots: { difficulty: "normal", count: 99, damage_scale: 1 },
+    bots: { difficulty: "normal", count: 69, damage_scale: 1 },
     spawns: { vehicles: 35, horses: 8 },
     loot: { gun_scale: 1, ammo_scale: 1, supply_scale: 1,
       attachment_scale: 1, scope_scale: 1, sniper_scale: 1 },
@@ -137,7 +138,11 @@ function defaultGameConfig() {
       "Airdrops carry the best weapons. Watch for the green beam.",
       "Revive teammates before looting."
     ],
-    modes: { classic: true, tdm: true, map_island: true },
+    /* new_map_6km = naye 6km map ka launch switch (owner
+       31 Dec 2026): Admin app Modes me ON/OFF, default OFF =
+       game me COMING SOON (sirf Ranked/Unranked). */
+    modes: { classic: true, tdm: true, map_island: true,
+      new_map_6km: false },
     welcome: { coins: 0, granite: 0, item_id: "" },
     nameChange: { price_granite: 499 },
     emoteStore: { gesture_granite: 299, dance_granite: 499 },
@@ -293,7 +298,7 @@ const FLAT_SPECS = {
      sirf map par ghumega — Admin Bot level me TEST chip. */
   bots: { difficulty: ["enum",
       ["easy", "normal", "hard", "pro", "test"]],
-    count: ["int", 0, 99], damage_scale: SCALE },
+    count: ["int", 0, 69], damage_scale: SCALE },
   spawns: { vehicles: ["int", 0, 200], horses: ["int", 0, 100] },
   loot: { gun_scale: SCALE, ammo_scale: SCALE, supply_scale: SCALE,
     attachment_scale: SCALE, scope_scale: SCALE,
@@ -303,7 +308,8 @@ const FLAT_SPECS = {
     action: ["enum", ["none", "store", "event", "pass"]] },
   socialLinks: { instagram: ["url"], youtube: ["url"],
     discord: ["url"], website: ["url"] },
-  modes: { classic: ["bool"], tdm: ["bool"], map_island: ["bool"] },
+  modes: { classic: ["bool"], tdm: ["bool"], map_island: ["bool"],
+    new_map_6km: ["bool"] },
   welcome: { coins: COINS, granite: GRANITE, item_id: ["itemid"] },
   nameChange: { price_granite: COINS },
   emoteStore: { gesture_granite: COINS, dance_granite: COINS },
@@ -542,7 +548,18 @@ function validateRank(v) {
   }
   return flatSection(filled, FLAT_SPECS.rank, "rank");
 }
+/* Bots (31 Dec shaam, kul 70): purana stored/Admin count 99
+   aaye to error ki jagah 69 clamp — difficulty/damage_scale
+   bache rahein, kul 70 se upar kabhi nahi. */
+function validateBots(v) {
+  if (!isObj(v)) return err("bots: object required");
+  const filled = Object.assign({}, v);
+  if (Number(filled.count) > 69 &&
+      Number(filled.count) <= 99) filled.count = 69;
+  return flatSection(filled, FLAT_SPECS.bots, "bots");
+}
 const VALIDATORS = {
+  bots: validateBots,
   rank: validateRank,
   missions: validateMissions,
   storeSale: validateStoreSale,

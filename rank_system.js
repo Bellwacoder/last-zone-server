@@ -82,15 +82,20 @@ function rewardCoins(index) {
 function rankPointsFor(cfg, kills, placement) {
   const r = cfg || {};
   const num = (v, d) => Number.isFinite(Number(v)) ? Number(v) : d;
-  const p = Math.max(1, Math.floor(Number(placement) || 100));
+  /* Kul 70: placement 70 se upar kabhi nahi. */
+  const p = Math.min(70, Math.max(1,
+    Math.floor(Number(placement) || 70)));
   let pts = Math.max(0, Math.floor(Number(kills) || 0)) *
     num(r.kill_points, 3);
   if (p === 1) pts += num(r.win_points, 50);
-  else if (p <= 5) pts += num(r.top5_points, 35);
-  else if (p <= 10) pts += num(r.top10_points, 25);
-  else if (p <= 25) pts += num(r.top25_points, 12);
-  else if (p <= 50) pts += num(r.mid_points, -5);
-  else if (p <= 75) pts += num(r.low_points, -12);
+  /* 70 field ke band (purane 100 band hisse hisaab se):
+     #2-4, #5-7, #8-18, #19-35, #36-53, #54-70.
+     Client GameConfig.rank_points_for mirror yahi hai. */
+  else if (p <= 4) pts += num(r.top5_points, 35);
+  else if (p <= 7) pts += num(r.top10_points, 25);
+  else if (p <= 18) pts += num(r.top25_points, 12);
+  else if (p <= 35) pts += num(r.mid_points, -5);
+  else if (p <= 53) pts += num(r.low_points, -12);
   else pts += num(r.bottom_points, -20);
   return Math.round(pts);
 }

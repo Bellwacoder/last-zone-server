@@ -76,7 +76,7 @@ const DATA_FILE = process.env.DATA_FILE ||
     : path.join(__dirname, "data-" + ROLE + ".json"));
 const MAX_ROOM = 4; /* one squad */
 const GRACE_MS = 120000; /* reconnect window mid-match (network drop) */
-const VERSION = "2.17.0";
+const VERSION = "2.20.0";
 /* Knockdown bleed-out (owner 30 Dec 2026): PUBG Mobile rate —
    1st knock 120s, 2nd 77s, 3rd 50s, 4th 35s, 5th+ 21s.
    Client knock_bleed.gd me wahi table hai; bleed = bacha samay
@@ -92,8 +92,8 @@ function startKnock(e) {
   e.knockCount = (e.knockCount | 0) + 1;
   e.bleed = knockBleedSeconds(e.knockCount);
 }
-const CAPS = ["auth", "cloud", "authdmg", "party", "voice", "google", "reset", "admin", "messages", "worldchat", "redeem", "catalog", "control", "events", "bans", "mailbox", "matchmaking100", "store", "missions", "pass", "leaderboard", "spectate", "avatar", "fcm", "servermode", "passconfig", "gameconfig", "suspend", "gaminguid", "matchmakingpool", "billboard", "adminstats", "lobbymusic", "mailinbox", "frienddm", "giftcoins", "matchhistory", "equippedsync", "tdm4v4", "rankedflag", "anticheat", "zoneauth", "communitychat", "contentupdate", "matchsim",
-  "earlyleaver", "merit", "rejoinpopup", "fcmpush", "sociallinks", "rejoinleaderboard", "ranksystem", "rankrewards", "offlinepush"];
+const CAPS = ["auth", "cloud", "authdmg", "party", "voice", "google", "reset", "admin", "messages", "worldchat", "redeem", "catalog", "control", "events", "bans", "mailbox", "matchmaking70", "store", "missions", "pass", "leaderboard", "spectate", "avatar", "fcm", "servermode", "passconfig", "gameconfig", "suspend", "gaminguid", "matchmakingpool", "billboard", "adminstats", "lobbymusic", "mailinbox", "frienddm", "giftcoins", "matchhistory", "equippedsync", "tdm4v4", "rankedflag", "anticheat", "zoneauth", "communitychat", "contentupdate", "matchsim",
+  "earlyleaver", "merit", "rejoinpopup", "fcmpush", "sociallinks", "rejoinleaderboard", "ranksystem", "rankrewards", "offlinepush", "teammateinspect", "newmaplaunch", "match70"];
 const MODES = ["classic", "quick", "longshot", "tdm"];
 const MAPS = ["last", "desert", "snow", "small", "volcano"];
 const SESSION_MS = 180 * 24 * 3600 * 1000;
@@ -643,7 +643,8 @@ function roomView(room) {
       id: p.id, name: p.name, ready: p.ready, alive: p.alive,
       hp: Math.round(p.hp), knocked: !!p.knocked,
       host: p.id === room.hostId, team: p.team || "blue",
-      squad: p.squad || 0, avatar: (store.avatars || {})[p.id] || "",
+      squad: p.squad || 0, gaming_uid: gamingUidOf(p.id) || "",
+      avatar: (store.avatars || {})[p.id] || "",
       online: clients.has(p.id), kills: p.kills, deaths: p.deaths || 0,
       placement: p.placement || null
     }))
@@ -672,7 +673,7 @@ function armTdmTimer(room){ if(room.mode!=="tdm") return; if(room.tdmTimer) clea
 function modeCapacity(mode) {
   return mode === "tdm" ? TDM_CAPACITY : MATCH_CAPACITY_LATE;
 }
-const MATCH_CAPACITY_LATE = 100;
+const MATCH_CAPACITY_LATE = 70; /* Classic kul 70: real + bots fill (owner 31 Dec shaam) */
 function poolKey(mode, ranked, map) {
   return mode + "|" + (ranked ? "ranked" : "unranked") + "|" + map;
 }
@@ -2213,7 +2214,7 @@ async function handleAuth(conn, m) {
 
 /* ============================================================
    v2.7.0 (owner 28 Dec 2026, server list Section 3):
-   - Asli multiplayer matchmaking: 100 player match, squad 4-4,
+   - Asli multiplayer matchmaking: 70 player match, squad 4-4,
      party saath rehti hai, baaki jagah client bots se bharta hai.
    - Loot/vehicle/horse/airdrop/grenade events server se sync,
      loot pehla uthane wala hi lega (server decide karta hai).
@@ -2224,12 +2225,12 @@ async function handleAuth(conn, m) {
    - Balance + owned items server par (dusre phone par milein).
    - Leaderboard, friend search, spectate, avatar, FCM token.
    ============================================================ */
-const MATCH_CAPACITY = 100;
+const MATCH_CAPACITY = 70;
 /* env override (tests): fixed initial pool wait in ms.
    Production: game config matchmaking wait_min/max_sec. */
 const MATCH_WAIT_MS = process.env.MATCH_WAIT_MS
   ? parseInt(process.env.MATCH_WAIT_MS, 10) : null;
-const MATCH_COLLECT_THRESHOLD = 50;
+const MATCH_COLLECT_THRESHOLD = 35; /* kul 70 ka aadha */
 const matchQueue = []; /* {uids:[], mode, map, at} party groups */
 const waitingMatches = new Map(); /* mode -> room */
 function v27Store() {
@@ -2338,6 +2339,63 @@ function rankRewardsView(uid) {
   return { peak_points: Math.max(st.rankPeak || 0,
       st.rankPoints || 0), claimed };
 }
+/* Teammate inspect (31 Dec 2026): profile sirf pakke UID se --
+   gaming UID (public 8-digit) ya internal id, naam se kabhi
+   nahi (duplicate naam galat player de deta tha). Likes asal
+   ginati hi (purana +4 nakli base hata diya). XP: st.xp kul
+   hai, progress/needed curve se alag bhejo. ED own-profile
+   formula: kills / max(1, deaths). */
+function xpProgressOf(st) {
+  const curve = (store.gameConfig && store.gameConfig.xpCurve)
+    || { base: 100, growth: 50, max_level: 100 };
+  let lv = 1, left = Math.max(0, Number(st.xp) || 0);
+  while (lv < curve.max_level
+      && left >= curve.base + (lv - 1) * curve.growth) {
+    left -= curve.base + (lv - 1) * curve.growth; lv++;
+  }
+  return { level: lv, xp_progress: left,
+    xp_needed: Math.max(1, curve.base + (lv - 1) * curve.growth) };
+}
+function resolveProfileTarget(m) {
+  const g = String((m && m.target_uid) || "").trim();
+  if (g) {
+    const id = gamingUidIndex()[g];
+    return (id && store.players[id]) ? id : null;
+  }
+  const internal = String((m && m.target_id) || "").trim();
+  if (internal && store.players[internal]) return internal;
+  return null;
+}
+function profileView(targetUid) {
+  const st = statsOf(targetUid);
+  const pl = store.players[targetUid] || {};
+  const xp = xpProgressOf(st);
+  return {
+    found: true,
+    name: pl.name || "",
+    uid: gamingUidOf(targetUid) || "",
+    level: xp.level,
+    xp: xp.xp_progress, xp_progress: xp.xp_progress,
+    xp_needed: xp.xp_needed, xp_total: st.xp || 0,
+    rank: RankSystem.rankInfo(st.rankPoints).name,
+    rank_points: Math.max(0, st.rankPoints || 0),
+    rankPoints: Math.max(0, st.rankPoints || 0),
+    stats: { matches: st.matches || 0, wins: st.wins || 0,
+      top10: st.top10 || 0, kills: st.kills || 0,
+      deaths: st.deaths || 0, damage: st.damage || 0,
+      headshots: st.headshots || 0,
+      revives: st.revives || 0,
+      surviveMin: st.surviveMin || 0,
+      rankPoints: Math.max(0, st.rankPoints || 0),
+      xp: st.xp || 0, xp_progress: xp.xp_progress,
+      xp_needed: xp.xp_needed, level: xp.level },
+    ed: Math.round(((st.kills || 0)
+      / Math.max(1, st.deaths || 0)) * 100) / 100,
+    likes: ((store.profileLikes || {})[targetUid]) || 0,
+    bio: pl.bio || "",
+    avatar: (store.avatars || {})[targetUid] || "",
+    equipped: (store.equipped || {})[targetUid] || {} };
+}
 function progressView(uid) {
   const st = statsOf(uid), bal = balanceOf(uid);
   const pass = passStateOf(uid);
@@ -2355,7 +2413,7 @@ function progressView(uid) {
     avatar: store.avatars[uid] || "",
     equipped: (store.equipped || {})[uid] || {},
     match_history: ((store.matchHistory || {})[uid] || []).slice(0, 30),
-    profile_likes: 4 + (((store.profileLikes || {})[uid]) || 0),
+    profile_likes: ((store.profileLikes || {})[uid]) || 0,
     lastMatch: store.lastMatch[uid] || [] };
 }
 function sendProgress(conn) {
@@ -3247,7 +3305,7 @@ function startMatchRoom(room) {
   room.startAt = now() + 7000;
   const list = [...room.players.values()].filter((pp) => clients.has(pp.id));
   room.startedWith = list.length;
-  /* Squad/team: party group saath. BR squad 0..24; TDM blue pehle
+  /* Squad/team: party group saath. BR squad 0..17 (70/4); TDM blue pehle
      4 (group poora fit ho tabhi), baaki red — party tootti nahi. */
   const groups = room.groups && room.groups.length
     ? room.groups : list.map((pp) => [pp.id]);
@@ -3323,9 +3381,9 @@ function bumpPeriod(uid, base, n) {
 }
 /* Matchmaking pool (owner logic): first join opens pool with
    random wait_min..wait_max sec window (default 10-13s). Few
-   players (<50) at window end -> start, bots fill to 100.
-   Many players (>=50): keep collecting while arrivals are
-   active; start when full (100), or arrivals quiet for one
+   players (<35) at window end -> start, bots fill to 70.
+   Many players (>=35): keep collecting while arrivals are
+   active; start when full (70), or arrivals quiet for one
    initial-window length, or hard cap max_timer_min (default
    5 min) from first join — whichever first. */
 function matchmakingConfig() {
@@ -3455,7 +3513,7 @@ function lateJoinMatch(conn, room, party) {
       zone: zoneStateAt(room),
       spawn_left_sec: spawnLeftSec, players });
   }
-  /* Baaki clients: naya asli player = ek bot kam, kul 100 hi. */
+  /* Baaki clients: naya asli player = ek bot kam, kul 70 hi. */
   broadcastRoom(room, { t: "player_joined", code: room.code,
     players: players.filter((pl) =>
       joined.some((j) => j.id === pl.id)),
@@ -3859,42 +3917,19 @@ function handleV27(conn, m, room, me) {
       return true;
     }
     case "get_player_profile": {
-      const targetName = String(m.target_name || "");
-      let targetUid = null;
-      for (const [uid2, pl] of Object.entries(store.players || {}))
-        if (pl && (pl.name === targetName || pl.gaming_uid === String(m.target_uid || ""))) targetUid = uid2;
-      if (!targetUid) { send(conn, { t: "player_profile", profile: {
-        name: targetName, uid: String(m.target_uid || ""), level: 1,
-        rank: "ROOKIE I", rank_points: 0, rankPoints: 0,
-        ed: 0, likes: 4, bio: "" } }); return true; }
-      const st = statsOf(targetUid);
-      const pl = store.players[targetUid] || {};
-      send(conn, { t: "player_profile", profile: {
-        name: pl.name || targetName,
-        uid: pl.gaming_uid || gamingUidOf(targetUid) || "",
-        level: st.level || 1,
-        rank: RankSystem.rankInfo(st.rankPoints).name,
-        rank_points: Math.max(0, st.rankPoints || 0),
-        rankPoints: Math.max(0, st.rankPoints || 0),
-        stats: { matches: st.matches || 0, wins: st.wins || 0,
-          top10: st.top10 || 0, kills: st.kills || 0,
-          deaths: st.deaths || 0, damage: st.damage || 0,
-          headshots: st.headshots || 0,
-          revives: st.revives || 0,
-          surviveMin: st.surviveMin || 0,
-          rankPoints: Math.max(0, st.rankPoints || 0),
-          xp: st.xp || 0, level: st.level || 1 },
-        ed: st.deaths > 0 ? Math.round((st.kills / st.deaths) * 100) / 100 : st.kills,
-        likes: 4 + (((store.profileLikes || {})[targetUid]) || 0),
-        bio: pl.bio || "" } });
+      const targetUid = resolveProfileTarget(m);
+      if (!targetUid) { send(conn, { t: "player_profile",
+        req_id: m.req_id || 0,
+        profile: { found: false,
+          uid: String(m.target_uid || "") } }); return true; }
+      send(conn, { t: "player_profile", req_id: m.req_id || 0,
+        profile: profileView(targetUid) });
       return true;
     }
     case "like_player": {
       // Result screen LIKE: once per match per player, no self-like.
       const targetName = String(m.target_name || "");
-      let targetUid = null;
-      for (const [uid2, pl] of Object.entries(store.players || {}))
-        if (pl && (pl.name === targetName || pl.gaming_uid === String(m.target_uid || ""))) targetUid = uid2;
+      const targetUid = resolveProfileTarget(m);
       if (!targetUid || targetUid === uid) {
         send(conn, { t: "like_result", ok: false, msg: "CANNOT LIKE" }); return true;
       }
@@ -3908,7 +3943,7 @@ function handleV27(conn, m, room, me) {
       store.profileLikes[targetUid] = (store.profileLikes[targetUid] || 0) + 1;
       saveStore();
       send(conn, { t: "like_result", ok: true, target_name: targetName,
-        profile_likes: 4 + store.profileLikes[targetUid] });
+        profile_likes: store.profileLikes[targetUid] });
       return true;
     }
     case "welcome_claim": {
