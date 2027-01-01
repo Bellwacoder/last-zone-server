@@ -77,7 +77,7 @@ const DATA_FILE = process.env.DATA_FILE ||
     : path.join(__dirname, "data-" + ROLE + ".json"));
 const MAX_ROOM = 4; /* one squad */
 const GRACE_MS = 120000; /* reconnect window mid-match (network drop) */
-const VERSION = "2.26.0";
+const VERSION = "2.28.0";
 /* Knockdown bleed-out (owner 30 Dec 2026): PUBG Mobile rate —
    1st knock 120s, 2nd 77s, 3rd 50s, 4th 35s, 5th+ 21s.
    Client knock_bleed.gd me wahi table hai; bleed = bacha samay
@@ -94,7 +94,7 @@ function startKnock(e) {
   e.bleed = knockBleedSeconds(e.knockCount);
 }
 const CAPS = ["auth", "cloud", "authdmg", "party", "voice", "google", "reset", "admin", "messages", "worldchat", "redeem", "catalog", "control", "events", "bans", "mailbox", "matchmaking70", "store", "missions", "pass", "leaderboard", "spectate", "avatar", "fcm", "servermode", "passconfig", "gameconfig", "suspend", "gaminguid", "matchmakingpool", "billboard", "adminstats", "lobbymusic", "mailinbox", "frienddm", "giftcoins", "matchhistory", "equippedsync", "tdm4v4", "rankedflag", "anticheat", "zoneauth", "communitychat", "contentupdate", "matchsim",
-  "earlyleaver", "merit", "rejoinpopup", "fcmpush", "sociallinks", "rejoinleaderboard", "ranksystem", "rankrewards", "offlinepush", "teammateinspect", "newmaplaunch", "match70", "modecounts", "weaponswap", "zonefix", "hudcloud", "relayfix", "hudlastupload", "matchid", "crashreport"];
+  "earlyleaver", "merit", "rejoinpopup", "fcmpush", "sociallinks", "rejoinleaderboard", "ranksystem", "rankrewards", "offlinepush", "teammateinspect", "newmaplaunch", "match70", "modecounts", "weaponswap", "zonefix", "hudcloud", "relayfix", "hudlastupload", "matchid", "crashreport", "historymatchid", "stacktrace"];
 const MODES = ["classic", "quick", "longshot", "tdm"];
 const MAPS = ["last", "desert", "snow", "small", "volcano"];
 const SESSION_MS = 180 * 24 * 3600 * 1000;
@@ -1232,9 +1232,13 @@ function recordMatchResult(room, p, opts) {
   v27Store();
   if (!Array.isArray(store.matchHistory[uid]))
     store.matchHistory[uid] = [];
+  /* Profile history me match code (boss 1 Jan 2027 raat):
+     per-player entry me bhi wahi CF-XXXXXX, taaki Profile
+     HISTORY har match ke saath code dikha sake. */
   store.matchHistory[uid].unshift({
     placement, kills, damage, mode: room.mode,
     rank_points: rankPts, early_leaver: earlyLeaver,
+    match_id: room.matchId || "",
     code, at: Math.floor(now() / 1000) });
   store.matchHistory[uid] = store.matchHistory[uid].slice(0, 30);
   const result = { code, mode: room.mode,
@@ -6689,12 +6693,20 @@ function adminGate(req, res) {
   }
   return true;
 }
-/* Admin READ gate (stats/players/player/logs/failures): when
-   ADMIN_TOKEN is configured the same token is required as for
-   writes; when it is unset (local dev only) reads stay open so
-   local tooling keeps working. */
+/* Admin READ gate (stats/players/player/logs/failures/crashes/
+   match): ADMIN_TOKEN required. 1 Jan 2027 raat saboot: Belmo
+   par token set nahi tha aur /admin/crashes + /admin/match
+   bina token khule the (player UID/naam public). Ab token
+   unset = 503 band; local dev ke liye ALLOW_OPEN_ADMIN_READ=1
+   khud set karna padega, default kabhi khula nahi. */
 function adminReadGate(req, res) {
-  if (!process.env.ADMIN_TOKEN) return true;
+  if (!process.env.ADMIN_TOKEN) {
+    if (process.env.ALLOW_OPEN_ADMIN_READ === "1") return true;
+    sendJsonStatus(res, 503, { ok: false,
+      error: "ADMIN_TOKEN not configured on server",
+      message: "ADMIN_TOKEN not configured on server" });
+    return false;
+  }
   if (adminTokenOk(req)) return true;
   sendJsonStatus(res, 401, { ok: false,
     error: "bad admin token", message: "bad admin token" });
@@ -9309,7 +9321,8 @@ const server = http.createServer((req, res) => {
   if (pathname === "/crash-report" && req.method === "POST") {
     let body = "", tooBig = false;
     req.on("data", (c) => { body += c;
-      if (body.length > 16384) { tooBig = true; req.destroy(); } });
+      /* stack trace + godot log ke saath bada payload */
+      if (body.length > 65536) { tooBig = true; req.destroy(); } });
     req.on("end", () => {
       if (tooBig) return;
       let d = null;
@@ -9343,7 +9356,11 @@ const server = http.createServer((req, res) => {
         serverId: str(d.server_id, 16),
         record: str(d.record, 2000),
         breadcrumbs: Array.isArray(d.breadcrumbs)
-          ? d.breadcrumbs.slice(-50).map((b) => str(b, 200)) : []
+          ? d.breadcrumbs.slice(-50).map((b) => str(b, 200)) : [],
+        /* Asal stack trace (apna native/Java handler,
+           2 Jan 2027) + Godot error log ki aakhri lines. */
+        stackTrace: str(d.stack_trace, 12000),
+        godotLog: str(d.godot_log, 6000)
       };
       if (!Array.isArray(store.crashReports))
         store.crashReports = [];
