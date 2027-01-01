@@ -76,7 +76,7 @@ const DATA_FILE = process.env.DATA_FILE ||
     : path.join(__dirname, "data-" + ROLE + ".json"));
 const MAX_ROOM = 4; /* one squad */
 const GRACE_MS = 120000; /* reconnect window mid-match (network drop) */
-const VERSION = "2.22.0";
+const VERSION = "2.23.0";
 /* Knockdown bleed-out (owner 30 Dec 2026): PUBG Mobile rate —
    1st knock 120s, 2nd 77s, 3rd 50s, 4th 35s, 5th+ 21s.
    Client knock_bleed.gd me wahi table hai; bleed = bacha samay
@@ -93,7 +93,7 @@ function startKnock(e) {
   e.bleed = knockBleedSeconds(e.knockCount);
 }
 const CAPS = ["auth", "cloud", "authdmg", "party", "voice", "google", "reset", "admin", "messages", "worldchat", "redeem", "catalog", "control", "events", "bans", "mailbox", "matchmaking70", "store", "missions", "pass", "leaderboard", "spectate", "avatar", "fcm", "servermode", "passconfig", "gameconfig", "suspend", "gaminguid", "matchmakingpool", "billboard", "adminstats", "lobbymusic", "mailinbox", "frienddm", "giftcoins", "matchhistory", "equippedsync", "tdm4v4", "rankedflag", "anticheat", "zoneauth", "communitychat", "contentupdate", "matchsim",
-  "earlyleaver", "merit", "rejoinpopup", "fcmpush", "sociallinks", "rejoinleaderboard", "ranksystem", "rankrewards", "offlinepush", "teammateinspect", "newmaplaunch", "match70", "modecounts", "weaponswap", "zonefix"];
+  "earlyleaver", "merit", "rejoinpopup", "fcmpush", "sociallinks", "rejoinleaderboard", "ranksystem", "rankrewards", "offlinepush", "teammateinspect", "newmaplaunch", "match70", "modecounts", "weaponswap", "zonefix", "hudcloud"];
 const MODES = ["classic", "quick", "longshot", "tdm"];
 const MAPS = ["last", "desert", "snow", "small", "volcano"];
 const SESSION_MS = 180 * 24 * 3600 * 1000;
@@ -2288,7 +2288,7 @@ function v27Store() {
   for (const k of ["progress", "stats", "claims", "owned", "balances",
       "avatars", "fcmTokens", "lastMatch", "passState",
       "equipped", "matchHistory", "directMessages",
-      "pendingResults"])
+      "pendingResults", "hudLayouts"])
     if (!store[k] || typeof store[k] !== "object" || Array.isArray(store[k]))
       store[k] = {};
 }
@@ -2469,6 +2469,63 @@ function progressView(uid) {
 }
 function sendProgress(conn) {
   send(conn, Object.assign({ t: "progress" }, progressView(conn.playerId)));
+}
+/* Custom HUD cloud (boss order 1 Jan 2027): Settings >
+   CUSTOMIZE BUTTONS ke icon button se teeno section
+   (match/vehicle/horse) ka layout per-player uid ke saath
+   persistent store me save hota hai; game delete/reinstall
+   ke baad same account (guest uid ya Google-linked uid,
+   dono ek hi playerId) se download par wahi layout wapas.
+   Sirf layout number rakhe jate hain — section/id pattern,
+   entry cap, size cap aur number clamp ke saath; script,
+   secret ya ajnabee field store me ghus hi nahi sakta. */
+const HUD_SECTIONS = ["match", "vehicle", "horse"];
+const HUD_MAX_ENTRIES = 80;
+const HUD_MAX_BYTES = 64 * 1024;
+function cleanHudLayout(input) {
+  if (!input || typeof input !== "object" || Array.isArray(input))
+    return null;
+  if (JSON.stringify(input).length > HUD_MAX_BYTES) return null;
+  const out = {};
+  for (const section of HUD_SECTIONS) {
+    const entries = input[section];
+    if (entries === undefined) { out[section] = {}; continue; }
+    if (!entries || typeof entries !== "object" ||
+        Array.isArray(entries)) return null;
+    const ids = Object.keys(entries);
+    if (ids.length > HUD_MAX_ENTRIES) return null;
+    const clean = {};
+    for (const id of ids) {
+      if (!/^[A-Z0-9_]{1,40}$/.test(id)) return null;
+      const e = entries[id];
+      if (!e || typeof e !== "object" || Array.isArray(e))
+        return null;
+      if (id === "JOYSTICK_RUN") {
+        const d = Number(e.distance);
+        if (!Number.isFinite(d)) return null;
+        clean[id] = { distance: Math.max(0, Math.min(2000, d)) };
+        continue;
+      }
+      const off = Array.isArray(e.off) ? e.off : [];
+      const ox = Number(off[0]), oy = Number(off[1]);
+      const scale = Number(e.scale), opacity = Number(e.opacity);
+      if (![ox, oy, scale, opacity].every(Number.isFinite))
+        return null;
+      clean[id] = {
+        off: [Math.max(-1, Math.min(1, ox)),
+              Math.max(-1, Math.min(1, oy))],
+        scale: Math.max(0.5, Math.min(1.8, scale)),
+        opacity: Math.max(0.15, Math.min(1, opacity)) };
+    }
+    out[section] = clean;
+  }
+  for (const key of Object.keys(input))
+    if (!HUD_SECTIONS.includes(key)) return null;
+  return out;
+}
+function hudEntryCount(layout) {
+  return HUD_SECTIONS.reduce((n, s) =>
+    n + Object.keys(layout[s] || {}).length, 0);
 }
 function dayKey() { return new Date().toISOString().slice(0, 10); }
 function weekKey() {
@@ -3968,6 +4025,34 @@ function handleV27(conn, m, room, me) {
       return true;
     }
     case "progress_get": sendProgress(conn); return true;
+    case "hud_layout_upload": {
+      const layout = cleanHudLayout(m.layout);
+      if (!layout) {
+        send(conn, { t: "hud_layout_result", action: "upload",
+          ok: false, code: "invalid" });
+        return true;
+      }
+      v27Store();
+      store.hudLayouts[uid] = { layout, updatedAt: now() };
+      saveStore();
+      send(conn, { t: "hud_layout_result", action: "upload",
+        ok: true, entries: hudEntryCount(layout) });
+      return true;
+    }
+    case "hud_layout_download": {
+      v27Store();
+      const rec = store.hudLayouts[uid];
+      if (!rec || !rec.layout) {
+        send(conn, { t: "hud_layout_result", action: "download",
+          ok: false, code: "no_saved" });
+        return true;
+      }
+      send(conn, { t: "hud_layout_result", action: "download",
+        ok: true, layout: rec.layout,
+        entries: hudEntryCount(rec.layout),
+        updatedAt: rec.updatedAt || 0 });
+      return true;
+    }
     case "uid_get": {
       const acc2 = conn.account ? store.accounts[conn.account] : null;
       send(conn, { t: "uid_info", gaming_uid: acc2
@@ -7693,6 +7778,7 @@ function resetPlayerProgress(uid) {
   if (store.equipped) store.equipped[uid] = {};
   if (store.matchHistory) store.matchHistory[uid] = [];
   if (store.lastMatch) store.lastMatch[uid] = [];
+  if (store.hudLayouts) delete store.hudLayouts[uid];
   const acc = accountByUid(uid);
   if (acc) {
     acc.save = null;
@@ -7721,7 +7807,7 @@ function deletePlayerData(uid) {
   delete store.players[uid];
   for (const k of ["balances", "stats", "owned", "passState",
       "equipped", "matchHistory", "lastMatch", "avatars",
-      "fcmTokens", "progress"])
+      "fcmTokens", "progress", "hudLayouts"])
     if (store[k]) delete store[k][uid];
   if (store.playerMailbox) delete store.playerMailbox[uid];
   if (store.profileLikes) delete store.profileLikes[uid];
