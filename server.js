@@ -77,7 +77,7 @@ const DATA_FILE = process.env.DATA_FILE ||
     : path.join(__dirname, "data-" + ROLE + ".json"));
 const MAX_ROOM = 4; /* one squad */
 const GRACE_MS = 120000; /* reconnect window mid-match (network drop) */
-const VERSION = "2.25.0";
+const VERSION = "2.26.0";
 /* Knockdown bleed-out (owner 30 Dec 2026): PUBG Mobile rate —
    1st knock 120s, 2nd 77s, 3rd 50s, 4th 35s, 5th+ 21s.
    Client knock_bleed.gd me wahi table hai; bleed = bacha samay
@@ -94,7 +94,7 @@ function startKnock(e) {
   e.bleed = knockBleedSeconds(e.knockCount);
 }
 const CAPS = ["auth", "cloud", "authdmg", "party", "voice", "google", "reset", "admin", "messages", "worldchat", "redeem", "catalog", "control", "events", "bans", "mailbox", "matchmaking70", "store", "missions", "pass", "leaderboard", "spectate", "avatar", "fcm", "servermode", "passconfig", "gameconfig", "suspend", "gaminguid", "matchmakingpool", "billboard", "adminstats", "lobbymusic", "mailinbox", "frienddm", "giftcoins", "matchhistory", "equippedsync", "tdm4v4", "rankedflag", "anticheat", "zoneauth", "communitychat", "contentupdate", "matchsim",
-  "earlyleaver", "merit", "rejoinpopup", "fcmpush", "sociallinks", "rejoinleaderboard", "ranksystem", "rankrewards", "offlinepush", "teammateinspect", "newmaplaunch", "match70", "modecounts", "weaponswap", "zonefix", "hudcloud", "relayfix", "hudlastupload"];
+  "earlyleaver", "merit", "rejoinpopup", "fcmpush", "sociallinks", "rejoinleaderboard", "ranksystem", "rankrewards", "offlinepush", "teammateinspect", "newmaplaunch", "match70", "modecounts", "weaponswap", "zonefix", "hudcloud", "relayfix", "hudlastupload", "matchid", "crashreport"];
 const MODES = ["classic", "quick", "longshot", "tdm"];
 const MAPS = ["last", "desert", "snow", "small", "volcano"];
 const SESSION_MS = 180 * 24 * 3600 * 1000;
@@ -156,7 +156,7 @@ let store = { players: {}, friends: {}, requests: {}, aliases: {},
   accounts: {}, uidAccount: {}, names: {}, adminMessages: [],
   worldChat: [], communityChat: [], redeemCodes: [], catalogItems: [],
   bans: {}, mutes: {}, gameControl: null, events: [],
-  playerMailbox: {}, audit: [] };
+  playerMailbox: {}, audit: [], matchHistory: {}, crashReports: [] };
 try {
   const raw = JSON.parse(fs.readFileSync(DATA_FILE, "utf8"));
   if (raw && typeof raw === "object") store = Object.assign(store, raw);
@@ -168,7 +168,8 @@ try {
   if (!Array.isArray(store.catalogItems)) store.catalogItems = [];
   if (!Array.isArray(store.events)) store.events = [];
   if (!Array.isArray(store.audit)) store.audit = [];
-  ["bans", "mutes", "playerMailbox"].forEach((k) => {
+  if (!Array.isArray(store.crashReports)) store.crashReports = [];
+  ["bans", "mutes", "playerMailbox", "matchHistory"].forEach((k) => {
     if (!store[k] || typeof store[k] !== "object" || Array.isArray(store[k]))
       store[k] = {};
   });
@@ -602,6 +603,63 @@ function roomCode() {
   } while (rooms.has(code));
   return code;
 }
+/* ---------- Match ID (boss order 1 Jan 2027 raat) ----------
+   Har match ki pakki unique pehchan: CF-XXXXXX (6 akshar,
+   uljhan wale 0/O/1/I nahi). Server banata hai, history
+   store me hamesha ke liye rehti hai (takraav check usi
+   se), client ko match_start/room_state me milti hai,
+   result screen + crash report me wahi ID jaati hai.
+   Admin: GET /admin/match?id=CF-XXXXXX (token gate). */
+function newMatchId() {
+  if (!store.matchHistory || typeof store.matchHistory !== "object")
+    store.matchHistory = {};
+  const chars = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+  let id;
+  do {
+    id = "CF-";
+    for (let i = 0; i < 6; i++)
+      id += chars[(Math.random() * chars.length) | 0];
+  } while (store.matchHistory[id]);
+  return id;
+}
+function assignMatchId(room, realCount) {
+  if (room.matchId) return room.matchId;
+  room.matchId = newMatchId();
+  store.matchHistory[room.matchId] = {
+    id: room.matchId, mode: room.mode, map: room.map,
+    ranked: !!room.ranked, server: ROLE,
+    startedAt: room.startedAt || now(), finishedAt: null,
+    realPlayers: realCount || 0,
+    capacity: modeCapacity(room.mode),
+    players: [...room.players.values()].map((p) => ({
+      uid: p.id, name: p.name, team: p.team || "" })),
+    result: null
+  };
+  /* History had: sabse purane 2000 se zyada na rakho. */
+  const keys = Object.keys(store.matchHistory);
+  if (keys.length > 2000) {
+    keys.sort((a, b) => (store.matchHistory[a].startedAt || 0) -
+      (store.matchHistory[b].startedAt || 0));
+    keys.slice(0, keys.length - 2000)
+      .forEach((k) => delete store.matchHistory[k]);
+  }
+  saveStore();
+  adminLog("info", "match id " + room.matchId + " " + room.mode +
+    " room " + room.code);
+  return room.matchId;
+}
+function finishMatchHistory(room, result) {
+  if (!room.matchId) return;
+  const h = (store.matchHistory || {})[room.matchId];
+  if (!h) return;
+  h.finishedAt = room.finishedAt || now();
+  h.result = result;
+  h.players = [...room.players.values()].map((p) => ({
+    uid: p.id, name: p.name, team: p.team || "",
+    kills: p.kills || 0, deaths: p.deaths || 0,
+    placement: p.placement || null }));
+  saveStore();
+}
 function send(conn, obj) {
   if (conn && conn.open) conn.sendText(JSON.stringify(obj));
 }
@@ -631,7 +689,8 @@ function notifyFriendsOf(playerId) {
 }
 function roomView(room) {
   return {
-    t: "room_state", code: room.code, hostId: room.hostId,
+    t: "room_state", code: room.code, matchId: room.matchId || "",
+    hostId: room.hostId,
     kind: room.kind || "party",
     capacity: room.kind === "match" ? modeCapacity(room.mode) : 4,
     map: room.map, mode: room.mode, ranked: !!room.ranked,
@@ -1039,7 +1098,10 @@ function checkMatchWinner(room) {
     squadKeyOf(room, b.squad, b.team) === winnerSquad);
   room.winnerName = winnerReal ? winnerReal.name
     : (winnerBot ? winnerBot.name : winnerSquad);
-  broadcastRoom(room, { t: "winner", mode: room.mode,
+  finishMatchHistory(room, { winner: room.winnerName,
+    winnerSquad, aliveTotal: aliveTotal(room) });
+  broadcastRoom(room, { t: "winner", matchId: room.matchId || "",
+    mode: room.mode,
     ranked: !!room.ranked,
     id: winnerReal ? winnerReal.id : null,
     name: room.winnerName, squad: winnerSquad,
@@ -1501,7 +1563,10 @@ function finishTdm(room, team) {
   const winP = [...room.players.values()]
     .find((p) => p.team === team);
   setPhase(room, "finished");
-  broadcastRoom(room, { t: "winner", mode: "tdm", team,
+  finishMatchHistory(room, { winnerTeam: team,
+    tdmScore: room.tdmScore });
+  broadcastRoom(room, { t: "winner", matchId: room.matchId || "",
+    mode: "tdm", team,
     id: winP ? winP.id : null, name: winP ? winP.name : team,
     kills: winP ? winP.kills : 0, placement: 1,
     tdmScore: room.tdmScore, tdmTarget: TDM_TARGET, tdmTimeLeft: tdmTimeLeft(room) });
@@ -1836,7 +1901,8 @@ function joinRoom(conn, room) {
 }
 function matchResumedMsg(room, me) {
   return {
-    t: "match_resumed", code: room.code, map: room.map, mode: room.mode,
+    t: "match_resumed", code: room.code, matchId: room.matchId || "",
+    map: room.map, mode: room.mode,
     seed: room.seed, startAt: room.startAt, hostId: room.hostId,
     ranked: !!room.ranked, phase: room.phase || "match",
     capacity: modeCapacity(room.mode),
@@ -1949,7 +2015,8 @@ function rejoinOfferState(room, uid) {
 }
 function rejoinOfferMsg(room, p) {
   return {
-    t: "rejoin_offer", code: room.code, map: room.map,
+    t: "rejoin_offer", code: room.code, matchId: room.matchId || "",
+    map: room.map,
     mode: room.mode, ranked: !!room.ranked,
     phase: room.phase || "match", serverTime: now(),
     aliveTotal: aliveTotal(room), botsAlive: botsAlive(room),
@@ -3414,6 +3481,7 @@ function startMatchRoom(room) {
   room.startAt = now() + 7000;
   const list = [...room.players.values()].filter((pp) => clients.has(pp.id));
   room.startedWith = list.length;
+  assignMatchId(room, list.length);
   /* Squad/team: party group saath. BR squad 4-4 ke (Classic
      70 = 17 squad + 2, Quick 40 = 10, Longshot 30 = 7 + 2);
      TDM blue pehle
@@ -3455,7 +3523,8 @@ function startMatchRoom(room) {
   room.spectators = room.spectators || new Set();
   saveStore();
   broadcastRoom(room, {
-    t: "match_start", code: room.code, map: room.map, mode: room.mode,
+    t: "match_start", code: room.code, matchId: room.matchId,
+    map: room.map, mode: room.mode,
     ranked: !!room.ranked, phase: room.phase,
     state: "started",
     seed: room.seed, startAt: room.startAt, serverTime: now(),
@@ -3614,7 +3683,8 @@ function lateJoinMatch(conn, room, party) {
     avatar: store.avatars[pl.id] || "" }));
   for (const pl of joined) {
     const c = clients.get(pl.id);
-    if (c) send(c, { t: "match_start", code: room.code, map: room.map,
+    if (c) send(c, { t: "match_start", code: room.code,
+      matchId: room.matchId || "", map: room.map,
       mode: room.mode, ranked: !!room.ranked, phase: room.phase,
       state: "started", lateJoin: true,
       seed: room.seed, startAt: room.startAt, serverTime: now(),
@@ -5371,6 +5441,7 @@ function handle(conn, m) {
       const list = [...room.players.values()]
         .filter((pp) => clients.has(pp.id));
       room.startedWith = list.length;
+      assignMatchId(room, list.length);
       const cap = modeCapacity(room.mode);
       list.forEach((pp) => {
         pp.alive = true; pp.hp = 200; pp.kills = 0; pp.deaths = 0;
@@ -5384,7 +5455,8 @@ function handle(conn, m) {
         pp.lastZoneDamageAt = 0;
       });
       broadcastRoom(room, {
-        t: "match_start", code: room.code, map: room.map,
+        t: "match_start", code: room.code, matchId: room.matchId,
+        map: room.map,
         mode: room.mode, ranked: !!room.ranked, phase: room.phase,
         seed: room.seed, startAt: room.startAt,
         serverTime: now(), hostId: room.hostId,
@@ -9199,6 +9271,113 @@ const server = http.createServer((req, res) => {
     }
     sendJson(res, { ok: true, version: VERSION, serverTime: now(),
       player: view });
+    return;
+  }
+  if (pathname === "/admin/match") {
+    if (!adminReadGate(req, res)) return;
+    /* ?id=CF-XXXXXX — ek match ki poori history; bina id
+       ke aakhri 50 match ki list (naye pehle). */
+    const id = String(query.get("id") || "").toUpperCase().trim();
+    const hist = store.matchHistory || {};
+    if (id) {
+      const h = hist[id];
+      if (!h) {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false,
+          error: "match not found", message: "match not found",
+          serverTime: now() }));
+        return;
+      }
+      sendJson(res, { ok: true, version: VERSION,
+        serverTime: now(), match: h });
+      return;
+    }
+    const list = Object.values(hist)
+      .sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0))
+      .slice(0, 50);
+    sendJson(res, { ok: true, version: VERSION,
+      serverTime: now(), count: list.length, matches: list });
+    return;
+  }
+  /* Crash reports (boss order 1 Jan 2027 raat): game agle
+     boot par pichle crash ka record yahan bhejta hai
+     (POST /crash-report, naam/email/UID kabhi nahi —
+     server sirf whitelist wale field rakhta hai), Admin
+     app GET /admin/crashes se padhta hai. Asli stack
+     trace Firebase Crashlytics console me hai; ye usi
+     crash ki game-haalat wali copy hai. */
+  if (pathname === "/crash-report" && req.method === "POST") {
+    let body = "", tooBig = false;
+    req.on("data", (c) => { body += c;
+      if (body.length > 16384) { tooBig = true; req.destroy(); } });
+    req.on("end", () => {
+      if (tooBig) return;
+      let d = null;
+      try { d = JSON.parse(body || "{}"); } catch (e) {}
+      if (!d || typeof d !== "object") {
+        sendJsonStatus(res, 400, { ok: false, error: "bad json" });
+        return;
+      }
+      const str = (v, n) => String(v == null ? "" : v).slice(0, n);
+      const num = (v) => Number.isFinite(Number(v)) ? Number(v) : -1;
+      const rec = {
+        id: crypto.randomBytes(8).toString("hex"),
+        receivedAt: now(),
+        crashUnix: num(d.crash_unix),
+        matchId: str(d.match_id, 16),
+        gameVersion: str(d.game_version, 16),
+        mode: str(d.mode, 16), arena: str(d.arena, 32),
+        scene: str(d.scene, 64),
+        matchSec: num(d.match_sec), shots: num(d.shots),
+        quality: str(d.quality, 16),
+        fpsSet: str(d.fps_set, 8), fpsNow: num(d.fps_now),
+        renderScale: num(d.render_scale),
+        shed: num(d.shed), thermal: !!d.thermal,
+        availMb: num(d.avail_mb), totalMb: num(d.total_mb),
+        pssMb: num(d.pss_mb), lowMem: num(d.low_mem),
+        videoMb: num(d.video_mb), texMb: num(d.tex_mb),
+        nodes: num(d.nodes), objects: num(d.objects),
+        resources: num(d.resources),
+        deviceModel: str(d.device_model, 64),
+        osVersion: str(d.os_version, 32),
+        serverId: str(d.server_id, 16),
+        record: str(d.record, 2000),
+        breadcrumbs: Array.isArray(d.breadcrumbs)
+          ? d.breadcrumbs.slice(-50).map((b) => str(b, 200)) : []
+      };
+      if (!Array.isArray(store.crashReports))
+        store.crashReports = [];
+      /* Wahi crash dobara na jude (crashUnix+matchId). */
+      const dup = store.crashReports.some((r) =>
+        r.crashUnix === rec.crashUnix && rec.crashUnix > 0 &&
+        r.matchId === rec.matchId);
+      if (!dup) {
+        store.crashReports.push(rec);
+        if (store.crashReports.length > 500)
+          store.crashReports = store.crashReports.slice(-500);
+        saveStore();
+        adminLog("warn", "crash report " + rec.matchId +
+          " " + rec.mode + "/" + rec.arena +
+          " sec=" + rec.matchSec);
+      }
+      sendJson(res, { ok: true, duplicate: dup });
+    });
+    req.on("error", () => {});
+    return;
+  }
+  if (pathname === "/admin/crashes") {
+    if (!adminReadGate(req, res)) return;
+    const q = String(query.get("search") || query.get("q") || "")
+      .toUpperCase().trim();
+    let list = (store.crashReports || []).slice().reverse();
+    if (q) list = list.filter((r) =>
+      (r.matchId || "").toUpperCase().includes(q) ||
+      (r.mode || "").toUpperCase().includes(q) ||
+      (r.arena || "").toUpperCase().includes(q) ||
+      (r.deviceModel || "").toUpperCase().includes(q));
+    list = list.slice(0, 100);
+    sendJson(res, { ok: true, version: VERSION,
+      serverTime: now(), count: list.length, crashes: list });
     return;
   }
   if (pathname === "/admin/logs") {
