@@ -76,7 +76,7 @@ const DATA_FILE = process.env.DATA_FILE ||
     : path.join(__dirname, "data-" + ROLE + ".json"));
 const MAX_ROOM = 4; /* one squad */
 const GRACE_MS = 120000; /* reconnect window mid-match (network drop) */
-const VERSION = "2.24.0";
+const VERSION = "2.25.0";
 /* Knockdown bleed-out (owner 30 Dec 2026): PUBG Mobile rate —
    1st knock 120s, 2nd 77s, 3rd 50s, 4th 35s, 5th+ 21s.
    Client knock_bleed.gd me wahi table hai; bleed = bacha samay
@@ -93,7 +93,7 @@ function startKnock(e) {
   e.bleed = knockBleedSeconds(e.knockCount);
 }
 const CAPS = ["auth", "cloud", "authdmg", "party", "voice", "google", "reset", "admin", "messages", "worldchat", "redeem", "catalog", "control", "events", "bans", "mailbox", "matchmaking70", "store", "missions", "pass", "leaderboard", "spectate", "avatar", "fcm", "servermode", "passconfig", "gameconfig", "suspend", "gaminguid", "matchmakingpool", "billboard", "adminstats", "lobbymusic", "mailinbox", "frienddm", "giftcoins", "matchhistory", "equippedsync", "tdm4v4", "rankedflag", "anticheat", "zoneauth", "communitychat", "contentupdate", "matchsim",
-  "earlyleaver", "merit", "rejoinpopup", "fcmpush", "sociallinks", "rejoinleaderboard", "ranksystem", "rankrewards", "offlinepush", "teammateinspect", "newmaplaunch", "match70", "modecounts", "weaponswap", "zonefix", "hudcloud", "relayfix"];
+  "earlyleaver", "merit", "rejoinpopup", "fcmpush", "sociallinks", "rejoinleaderboard", "ranksystem", "rankrewards", "offlinepush", "teammateinspect", "newmaplaunch", "match70", "modecounts", "weaponswap", "zonefix", "hudcloud", "relayfix", "hudlastupload"];
 const MODES = ["classic", "quick", "longshot", "tdm"];
 const MAPS = ["last", "desert", "snow", "small", "volcano"];
 const SESSION_MS = 180 * 24 * 3600 * 1000;
@@ -4048,10 +4048,15 @@ function handleV27(conn, m, room, me) {
         return true;
       }
       v27Store();
-      store.hudLayouts[uid] = { layout, updatedAt: now() };
+      /* LAST UPLOAD server par save/control hota hai (boss
+         order 1 Jan 2027): timestamp server apni ghadi se
+         lagata hai, phone ki ghadi se nakli time nahi ban
+         sakta. Page par dikhne wala time yahin se jata hai. */
+      const uploadedAt = now();
+      store.hudLayouts[uid] = { layout, updatedAt: uploadedAt };
       saveStore();
       send(conn, { t: "hud_layout_result", action: "upload",
-        ok: true, entries: hudEntryCount(layout) });
+        ok: true, entries: hudEntryCount(layout), uploadedAt });
       return true;
     }
     case "hud_layout_download": {
@@ -4065,7 +4070,19 @@ function handleV27(conn, m, room, me) {
       send(conn, { t: "hud_layout_result", action: "download",
         ok: true, layout: rec.layout,
         entries: hudEntryCount(rec.layout),
+        uploadedAt: rec.updatedAt || 0,
         updatedAt: rec.updatedAt || 0 });
+      return true;
+    }
+    case "hud_layout_status": {
+      /* Page khulte hi LAST UPLOAD time server se: reinstall
+         ke baad bhi wahi dikhe. Kabhi upload na hua ho to
+         uploadedAt 0 — client date ki jagah — dikhayega. */
+      v27Store();
+      const rec = store.hudLayouts[uid];
+      send(conn, { t: "hud_layout_result", action: "status",
+        ok: true, hasSaved: !!(rec && rec.layout),
+        uploadedAt: rec ? (rec.updatedAt || 0) : 0 });
       return true;
     }
     case "uid_get": {
