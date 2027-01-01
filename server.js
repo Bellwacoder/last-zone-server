@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// Redeploy 2027-01-01: Railway deployment gayab (404), server wapas ON karne ke liye.
 /* ============================================================
    LAST ZONE — online multiplayer + account server (v2)
    Zero dependencies: pure Node.js (http + crypto) WebSocket
