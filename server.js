@@ -76,7 +76,7 @@ const DATA_FILE = process.env.DATA_FILE ||
     : path.join(__dirname, "data-" + ROLE + ".json"));
 const MAX_ROOM = 4; /* one squad */
 const GRACE_MS = 120000; /* reconnect window mid-match (network drop) */
-const VERSION = "2.23.0";
+const VERSION = "2.24.0";
 /* Knockdown bleed-out (owner 30 Dec 2026): PUBG Mobile rate —
    1st knock 120s, 2nd 77s, 3rd 50s, 4th 35s, 5th+ 21s.
    Client knock_bleed.gd me wahi table hai; bleed = bacha samay
@@ -93,7 +93,7 @@ function startKnock(e) {
   e.bleed = knockBleedSeconds(e.knockCount);
 }
 const CAPS = ["auth", "cloud", "authdmg", "party", "voice", "google", "reset", "admin", "messages", "worldchat", "redeem", "catalog", "control", "events", "bans", "mailbox", "matchmaking70", "store", "missions", "pass", "leaderboard", "spectate", "avatar", "fcm", "servermode", "passconfig", "gameconfig", "suspend", "gaminguid", "matchmakingpool", "billboard", "adminstats", "lobbymusic", "mailinbox", "frienddm", "giftcoins", "matchhistory", "equippedsync", "tdm4v4", "rankedflag", "anticheat", "zoneauth", "communitychat", "contentupdate", "matchsim",
-  "earlyleaver", "merit", "rejoinpopup", "fcmpush", "sociallinks", "rejoinleaderboard", "ranksystem", "rankrewards", "offlinepush", "teammateinspect", "newmaplaunch", "match70", "modecounts", "weaponswap", "zonefix", "hudcloud"];
+  "earlyleaver", "merit", "rejoinpopup", "fcmpush", "sociallinks", "rejoinleaderboard", "ranksystem", "rankrewards", "offlinepush", "teammateinspect", "newmaplaunch", "match70", "modecounts", "weaponswap", "zonefix", "hudcloud", "relayfix"];
 const MODES = ["classic", "quick", "longshot", "tdm"];
 const MAPS = ["last", "desert", "snow", "small", "volcano"];
 const SESSION_MS = 180 * 24 * 3600 * 1000;
@@ -3691,6 +3691,8 @@ function findMatch(conn, m) {
   }
   const gcModes = gameConfig().modes;
   if ((mm.mode === "classic" && !gcModes.classic) ||
+      (mm.mode === "quick" && gcModes.quick === false) ||
+      (mm.mode === "longshot" && gcModes.longshot === false) ||
       (mm.mode === "tdm" && !gcModes.tdm)) {
     send(conn, { t: "error", msg: "This mode is off right now." });
     return;
@@ -3756,10 +3758,18 @@ function findMatch(conn, m) {
   queueBroadcast(room);
   broadcastRoom(room, roomView(room));
 }
+/* Client asal me jo kind bhejta hai woh sab yahan hona chahiye
+   (audit 1 Jan 2027): map_mark (squad pin), crate_claim (box
+   item first-come) aur crate_opened client bhejta tha par
+   allowlist me the hi nahi — server chup-chaap gira deta tha,
+   squad pin kabhi pahunchta hi nahi tha aur crate item dusre
+   player ke yahan bhi bacha rehta tha. map_pin2/crate_open
+   purane naam bhi rakhe hain (purana client). */
 const MATCH_EVENT_KINDS = ["loot_taken", "tdm_point",
   "vehicle_enter", "vehicle_leave",
   "vehicle_state", "horse_enter", "horse_leave", "horse_state",
-  "airdrop", "grenade", "emote", "map_pin2", "door", "crate_open",
+  "airdrop", "grenade", "emote", "map_pin2", "map_mark",
+  "door", "crate_open", "crate_opened", "crate_claim",
   /* Gun exchange bhaagte hue (owner 31 Dec 2026): dusre
      player par swap clip dikhane ka relay. Position slow
      state se khud sync hoti hai, ye sirf animation hai. */
@@ -3863,7 +3873,8 @@ function handleV27(conn, m, room, me) {
           finishTdm(room, team);
         return true;
       }
-      if (kind === "map_pin2" && room.kind === "match") {
+      if ((kind === "map_pin2" || kind === "map_mark") &&
+          room.kind === "match") {
         /* squad pin: dushman squad ko nahi (29 Dec fix) */
         const pkt = { t: "match_event", kind, from: uid,
           fromName: conn.name, data };
@@ -3989,8 +4000,12 @@ function handleV27(conn, m, room, me) {
         (meP && meP.earlyLeaver)) &&
         !(rroom && rroom.phase === "spawn_island");
       if (meP && earlyLeaver) meP.earlyLeaver = true;
+      /* Ranked sirf Classic (parseMapMode wahi niyam): room
+         gayab ho aur client ranked=true Quick/Longshot/TDM
+         bole to rank points nahi milenge. */
       const recRoom = rroom || { code, mode,
-        ranked: !!m.ranked, startedAt: now(), players: new Map() };
+        ranked: mode === "classic" && !!m.ranked,
+        startedAt: now(), players: new Map() };
       const recP = meP || { id: uid, name: conn.name,
         alive: placement > 1, kills: 0, damageDealt: 0,
         placement: null, earlyLeaver };
@@ -5496,6 +5511,23 @@ function handle(conn, m) {
         x: num(m.x, -4000, 4000), y: num(m.y, -50, 600),
         z: num(m.z, -4000, 4000),
         dx: num(m.dx, -1, 1), dy: num(m.dy, -1, 1), dz: num(m.dz, -1, 1),
+        weapon: String(m.weapon || "").slice(0, 20)
+      }, conn.playerId);
+      break;
+    }
+    case "dry_fire": {
+      /* Khaali mag trigger (client match_net on_dry_fire):
+         dusre asli player ko dry awaaz. Audit 1 Jan 2027 tak
+         server par ye case tha hi nahi — client bhejta tha,
+         server chup-chaap gira deta tha, awaaz kabhi jaati
+         hi nahi thi. Relay peer_dry_fire, client receiver
+         pehle se hai. */
+      if (!room || !me || !me.alive || me.knocked ||
+          !rateOk(conn, "dryfire", 10)) break;
+      broadcastRoom(room, {
+        t: "peer_dry_fire", id: conn.playerId,
+        x: num(m.x, -4000, 4000), y: num(m.y, -50, 600),
+        z: num(m.z, -4000, 4000),
         weapon: String(m.weapon || "").slice(0, 20)
       }, conn.playerId);
       break;
@@ -9179,7 +9211,10 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({
       ok: true, game: "last-zone",
-      latestVersion: process.env.LATEST_GAME_VERSION || "4.3.0",
+      /* Default khaali: pehle "4.3.0" (Godot version) pada tha,
+         game 1.6.8 hai — koi client ise padhe to hamesha
+         force-update loop. Asal latest env se hi aayega. */
+      latestVersion: process.env.LATEST_GAME_VERSION || "",
       updateUrl: process.env.UPDATE_URL || "",
       message: process.env.UPDATE_MESSAGE || "A new update is available. Please update Last Zone to the latest version."
     }));

@@ -129,8 +129,15 @@ function defaultGameConfig() {
        logo inhi par khulte hain. Admin app Social Links se
        edit hota hai; khali = game me COMING SOON. Website
        default asal Blogger page hai. */
-    socialLinks: { instagram: "", youtube: "", discord: "",
-      website: "https://grenyteclifffall.blogspot.com/" },
+    /* Official link (boss 31 Dec 2026, client game_config.gd
+       OFFICIAL_SOCIAL_LINKS wahi): pehle yahan khaali +
+       purana Blogger tha, client fallback se official khulta
+       tha par Admin me galat dikhta tha. Discord abhi nahi. */
+    socialLinks: {
+      instagram: "https://www.instagram.com/clifffallgrenyte",
+      youtube: "https://www.youtube.com/@clifffallgrenyte",
+      discord: "",
+      website: "https://grenyte-clifffall.cloud.run" },
     loadingTips: [
       "Land away from the plane path for safer loot.",
       "Headshots deal extra damage.",
@@ -141,8 +148,8 @@ function defaultGameConfig() {
     /* new_map_6km = naye 6km map ka launch switch (owner
        31 Dec 2026): Admin app Modes me ON/OFF, default OFF =
        game me COMING SOON (sirf Ranked/Unranked). */
-    modes: { classic: true, tdm: true, map_island: true,
-      new_map_6km: false },
+    modes: { classic: true, quick: true, longshot: true,
+      tdm: true, map_island: true, new_map_6km: false },
     welcome: { coins: 0, granite: 0, item_id: "" },
     nameChange: { price_granite: 499 },
     emoteStore: { gesture_granite: 299, dance_granite: 499 },
@@ -308,7 +315,8 @@ const FLAT_SPECS = {
     action: ["enum", ["none", "store", "event", "pass"]] },
   socialLinks: { instagram: ["url"], youtube: ["url"],
     discord: ["url"], website: ["url"] },
-  modes: { classic: ["bool"], tdm: ["bool"], map_island: ["bool"],
+  modes: { classic: ["bool"], quick: ["bool"],
+    longshot: ["bool"], tdm: ["bool"], map_island: ["bool"],
     new_map_6km: ["bool"] },
   welcome: { coins: COINS, granite: GRANITE, item_id: ["itemid"] },
   nameChange: { price_granite: COINS },
@@ -560,9 +568,53 @@ function validateBots(v) {
       Number(filled.count) <= 99) filled.count = 69;
   return flatSection(filled, FLAT_SPECS.bots, "bots");
 }
+/* Match reward (audit 1 Jan 2027): live stored config me
+   matchReward sab 0 pada tha — client all-zero ko asal
+   default (jeet 320 coin/180 XP) maan kar result par dikhata
+   tha, server 0 deta tha. Rank hollow wala hi niyam: sab
+   zero = kabhi set hi nahi hua, asal default. Admin kuch
+   bhi non-zero set kare to wahi chalega. */
+function validateMatchReward(v) {
+  if (!isObj(v)) return err("matchReward: object required");
+  const d = defaultGameConfig().matchReward;
+  const filled = Object.assign({}, d, v);
+  if (Object.keys(d).every((k) => !Number(filled[k])))
+    Object.assign(filled, d);
+  return flatSection(filled, FLAT_SPECS.matchReward,
+    "matchReward");
+}
+/* Modes: quick/longshot toggle baad me jude (audit 1 Jan
+   2027) — purana stored/Admin config inke bina aaye to
+   default ON bhar jayega, save fail nahi hoga. Client
+   mode_enabled bhi missing ko ON maanta hai. */
+function validateModes(v) {
+  if (!isObj(v)) return err("modes: object required");
+  const filled = Object.assign({}, defaultGameConfig().modes, v);
+  return flatSection(filled, FLAT_SPECS.modes, "modes");
+}
+/* Social links: purana stored khaali/Blogger official se
+   badlo (client fallback wahi karta hai) taaki Admin me bhi
+   asal link dikhe. Admin asal naya link set kare to wahi
+   rahega; discord khaali = COMING SOON waisa hi. */
+function validateSocialLinks(v) {
+  if (!isObj(v)) return err("socialLinks: object required");
+  const d = defaultGameConfig().socialLinks;
+  const filled = Object.assign({}, d, v);
+  for (const k of ["instagram", "youtube", "website"]) {
+    const val = String(filled[k] || "").trim();
+    if (!val || val ===
+        "https://grenyteclifffall.blogspot.com/")
+      filled[k] = d[k];
+  }
+  return flatSection(filled, FLAT_SPECS.socialLinks,
+    "socialLinks");
+}
 const VALIDATORS = {
   bots: validateBots,
   rank: validateRank,
+  matchReward: validateMatchReward,
+  modes: validateModes,
+  socialLinks: validateSocialLinks,
   missions: validateMissions,
   storeSale: validateStoreSale,
   granitePacks: validateGranitePacks,
