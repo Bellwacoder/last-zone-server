@@ -77,7 +77,7 @@ const DATA_FILE = process.env.DATA_FILE ||
     : path.join(__dirname, "data-" + ROLE + ".json"));
 const MAX_ROOM = 4; /* one squad */
 const GRACE_MS = 120000; /* reconnect window mid-match (network drop) */
-const VERSION = "2.31.0";
+const VERSION = "2.32.0";
 /* Knockdown bleed-out (owner 30 Dec 2026): PUBG Mobile rate —
    1st knock 120s, 2nd 77s, 3rd 50s, 4th 35s, 5th+ 21s.
    Client knock_bleed.gd me wahi table hai; bleed = bacha samay
@@ -94,7 +94,7 @@ function startKnock(e) {
   e.bleed = knockBleedSeconds(e.knockCount);
 }
 const CAPS = ["auth", "cloud", "authdmg", "party", "voice", "google", "reset", "admin", "messages", "worldchat", "redeem", "catalog", "control", "events", "bans", "mailbox", "matchmaking70", "store", "missions", "pass", "leaderboard", "spectate", "avatar", "fcm", "servermode", "passconfig", "gameconfig", "suspend", "gaminguid", "matchmakingpool", "billboard", "adminstats", "lobbymusic", "mailinbox", "frienddm", "giftcoins", "matchhistory", "equippedsync", "tdm4v4", "rankedflag", "anticheat", "zoneauth", "communitychat", "contentupdate", "matchsim",
-  "earlyleaver", "merit", "rejoinpopup", "fcmpush", "sociallinks", "rejoinleaderboard", "ranksystem", "rankrewards", "offlinepush", "teammateinspect", "newmaplaunch", "match70", "modecounts", "weaponswap", "zonefix", "hudcloud", "relayfix", "hudlastupload", "matchid", "crashreport", "historymatchid", "stacktrace", "websiteanalytics","websiteanalytics2"];
+  "earlyleaver", "merit", "rejoinpopup", "fcmpush", "sociallinks", "rejoinleaderboard", "ranksystem", "rankrewards", "offlinepush", "teammateinspect", "newmaplaunch", "match70", "modecounts", "weaponswap", "zonefix", "hudcloud", "relayfix", "hudlastupload", "matchid", "crashreport", "historymatchid", "stacktrace", "websiteanalytics","websiteanalytics2","playerdata"];
 const MODES = ["classic", "quick", "longshot", "tdm"];
 const MAPS = ["last", "desert", "snow", "small", "volcano"];
 const SESSION_MS = 180 * 24 * 3600 * 1000;
@@ -157,7 +157,7 @@ let store = { players: {}, friends: {}, requests: {}, aliases: {},
   worldChat: [], communityChat: [], redeemCodes: [], catalogItems: [],
   bans: {}, mutes: {}, gameControl: null, events: [],
   playerMailbox: {}, audit: [], matchHistory: {}, crashReports: [],
-  siteVisits: [] };
+  siteVisits: [], playerData: {}, playerEvents: [] };
 try {
   const raw = JSON.parse(fs.readFileSync(DATA_FILE, "utf8"));
   if (raw && typeof raw === "object") store = Object.assign(store, raw);
@@ -171,6 +171,8 @@ try {
   if (!Array.isArray(store.audit)) store.audit = [];
   if (!Array.isArray(store.crashReports)) store.crashReports = [];
   if (!Array.isArray(store.siteVisits)) store.siteVisits = [];
+  if (!store.playerData || typeof store.playerData !== "object" || Array.isArray(store.playerData)) store.playerData = {};
+  if (!Array.isArray(store.playerEvents)) store.playerEvents = [];
   ["bans", "mutes", "playerMailbox", "matchHistory"].forEach((k) => {
     if (!store[k] || typeof store[k] !== "object" || Array.isArray(store[k]))
       store[k] = {};
@@ -8148,6 +8150,8 @@ function siteRecordVisit(req, d) {
   const sid = siteClean(d.sid, 64), vid = siteClean(d.vid, 64);
   if (!/^[A-Za-z0-9_-]{8,64}$/.test(sid)) return null;
   if (!Array.isArray(store.siteVisits)) store.siteVisits = [];
+  if (!store.playerData || typeof store.playerData !== "object" || Array.isArray(store.playerData)) store.playerData = {};
+  if (!Array.isArray(store.playerEvents)) store.playerEvents = [];
   const sidH = sha256("site-sid:" + sid).slice(0, 24);
   const vidH = /^[A-Za-z0-9_-]{8,64}$/.test(vid)
     ? sha256("site-vid:" + vid).slice(0, 24) : sidH;
@@ -8413,6 +8417,154 @@ function siteAnalyticsSummary() {
       "No name, email or IP is stored." };
 }
 
+
+/* ---------- player data system (boss order 2 Jan 2027) ----------
+   PUBG/Free Fire style data, privacy policy me saaf likha.
+   Game POST /player-data bhejta hai (uid + device token ya
+   session se pehchan pakki), Admin GET /admin/player-data
+   (token gate) organised summary padhta hai.
+   IMEI/MAC/Android ID raw: aaj ke Android me aam app ko
+   nahi milte — client jo de sakta hai wahi aata hai,
+   device id hash roop me. Jhootha data nahi banta. */
+const PD_STR = ["nickname","region","country","city","avatarId",
+  "deviceModel","deviceBrand","osName","osVersion","appVersion",
+  "networkType","carrier","timezone","language","screen",
+  "gpu","cpu","loginMethod","currentScene","matchMode",
+  "matchMap","matchId","integrity","installer"];
+const PD_NUM = ["batteryPct","screenW","screenH","refreshHz",
+  "ramTotalMb","ramFreeMb","storageFreeMb","storageTotalMb",
+  "wifiStrengthPct","pingMs","fps","level","coins","granite",
+  "sessionSec","totalPlaySec","loginCount"];
+const PD_BOOL = ["charging","inMatch","emulatorSuspect",
+  "rootSuspect","debugBuild","vpnSuspect"];
+function pdClean(v,n){return String(v==null?"":v)
+  .replace(/[<>"]/g,"").trim().slice(0,n||80);}
+function pdAuthOk(uid,d){
+  if(!uid||typeof uid!=="string"||uid.length>80) return false;
+  if(d.session && accountForSession(uid,String(d.session))) return true;
+  const known=store.players[uid];
+  const tok=String(d.deviceToken||"");
+  if(known&&known.tokenHash&&tok.length>=24&&
+     known.tokenHash===sha256(tok)) return true;
+  return false;
+}
+function pdRecord(req,d){
+  const uid=pdClean(d.uid,80);
+  if(!pdAuthOk(uid,d)) return null;
+  if(!store.playerData||typeof store.playerData!=="object")
+    store.playerData={};
+  if(!Array.isArray(store.playerEvents)) store.playerEvents=[];
+  const t=now();
+  const ip=String(req.headers["x-forwarded-for"]||
+    req.socket.remoteAddress||"").split(",")[0].trim().slice(0,64);
+  let rec=store.playerData[uid];
+  if(!rec){rec={uid,firstSeen:t,logins:0,events:0,searches:[],
+    activity:{},purchases:[]};store.playerData[uid]=rec;}
+  rec.lastSeen=t; rec.ip=ip; rec.ipHash=sha256("pd-ip:"+ip).slice(0,16);
+  const prof=(d.profile&&typeof d.profile==="object")?d.profile:{};
+  PD_STR.forEach(k=>{if(prof[k]!=null&&pdClean(prof[k],120))
+    rec[k]=pdClean(prof[k],120);});
+  PD_NUM.forEach(k=>{const n=Number(prof[k]);
+    if(isFinite(n)) rec[k]=Math.max(-1,Math.min(1e12,n));});
+  PD_BOOL.forEach(k=>{if(prof[k]!=null) rec[k]=!!prof[k];});
+  if(prof.deviceIdHash) rec.deviceIdHash=
+    pdClean(prof.deviceIdHash,80);
+  if(prof.androidIdHash) rec.androidIdHash=
+    pdClean(prof.androidIdHash,80);
+  const evs=Array.isArray(d.events)?d.events.slice(0,50):[];
+  evs.forEach(e=>{
+    if(!e||typeof e!=="object") return;
+    const type=pdClean(e.type,40); if(!type) return;
+    const ev={ts:t,uid,type,
+      detail:pdClean(e.detail,200),
+      value:isFinite(Number(e.value))?Number(e.value):0};
+    store.playerEvents.push(ev); rec.events++;
+    rec.activity[type]=(rec.activity[type]||0)+1;
+    if(type==="login"){rec.logins++;rec.lastLoginAt=t;}
+    if(type==="search"&&ev.detail){
+      rec.searches.unshift({ts:t,q:ev.detail});
+      rec.searches=rec.searches.slice(0,50);}
+    if(type==="purchase"&&ev.detail){
+      rec.purchases.unshift({ts:t,item:ev.detail,
+        value:ev.value});
+      rec.purchases=rec.purchases.slice(0,100);}
+  });
+  if(store.playerEvents.length>20000)
+    store.playerEvents=store.playerEvents.slice(-20000);
+  saveStore();
+  return {ok:true,stored:evs.length};
+}
+function pdSummary(){
+  const rows=Object.values(store.playerData||{});
+  const t=now(),DAY=24*3600*1000;
+  const top=(fn)=>{const m={};rows.forEach(r=>{
+    const k=fn(r)||"Unknown";m[k]=(m[k]||0)+1;});
+    return Object.entries(m).map(([name,count])=>
+      ({name,count})).sort((a,b)=>b.count-a.count).slice(0,10);};
+  const chatCount=(store.worldChat||[]).length+
+    (store.communityChat||[]).length;
+  return {ok:true,version:VERSION,serverTime:t,
+    totals:{players:rows.length,
+      online:Object.keys(clients).length||clients.size||0,
+      activeToday:rows.filter(r=>r.lastSeen>=t-DAY).length,
+      active7d:rows.filter(r=>r.lastSeen>=t-7*DAY).length,
+      active30d:rows.filter(r=>r.lastSeen>=t-30*DAY).length,
+      events:(store.playerEvents||[]).length,
+      crashes:(store.crashReports||[]).length,
+      chatMessages:chatCount,
+      matches:Object.keys(store.matchHistory||{}).length,
+      purchases:rows.reduce((a,r)=>a+(r.purchases||[]).length,0),
+      searches:rows.reduce((a,r)=>a+(r.searches||[]).length,0)},
+    devices:top(r=>r.deviceModel),brands:top(r=>r.deviceBrand),
+    systems:top(r=>r.osName+" "+(r.osVersion||"")),
+    networks:top(r=>r.networkType),carriers:top(r=>r.carrier),
+    countries:top(r=>r.country),regions:top(r=>r.region),
+    languages:top(r=>r.language),screens:top(r=>r.screen),
+    appVersions:top(r=>r.appVersion),
+    loginMethods:top(r=>r.loginMethod),
+    activity:(()=>{const m={};rows.forEach(r=>
+      Object.entries(r.activity||{}).forEach(([k,v])=>
+        m[k]=(m[k]||0)+v));
+      return Object.entries(m).map(([name,count])=>
+        ({name,count})).sort((a,b)=>b.count-a.count)
+        .slice(0,20);})(),
+    antiCheat:{emulatorSuspect:rows.filter(r=>r.emulatorSuspect).length,
+      rootSuspect:rows.filter(r=>r.rootSuspect).length,
+      vpnSuspect:rows.filter(r=>r.vpnSuspect).length,
+      debugBuild:rows.filter(r=>r.debugBuild).length,
+      banned:Object.keys(store.bans||{}).length,
+      muted:Object.keys(store.mutes||{}).length},
+    recentPlayers:rows.slice().sort((a,b)=>
+      (b.lastSeen||0)-(a.lastSeen||0)).slice(0,50).map(r=>({
+      uid:r.uid,nickname:r.nickname||"",region:r.region||"",
+      country:r.country||"",city:r.city||"",ip:r.ip||"",
+      deviceModel:r.deviceModel||"",deviceBrand:r.deviceBrand||"",
+      os:(r.osName||"")+" "+(r.osVersion||""),
+      appVersion:r.appVersion||"",networkType:r.networkType||"",
+      carrier:r.carrier||"",batteryPct:r.batteryPct,
+      charging:!!r.charging,screen:r.screen||"",
+      timezone:r.timezone||"",language:r.language||"",
+      level:r.level||0,coins:r.coins||0,granite:r.granite||0,
+      logins:r.logins||0,lastLoginAt:r.lastLoginAt||0,
+      lastSeen:r.lastSeen||0,firstSeen:r.firstSeen||0,
+      inMatch:!!r.inMatch,matchMode:r.matchMode||"",
+      matchId:r.matchId||"",pingMs:r.pingMs||0,fps:r.fps||0,
+      ramFreeMb:r.ramFreeMb,storageFreeMb:r.storageFreeMb,
+      wifiStrengthPct:r.wifiStrengthPct,
+      deviceIdHash:r.deviceIdHash||"",
+      androidIdHash:r.androidIdHash||"",
+      integrity:r.integrity||"",
+      searches:(r.searches||[]).slice(0,10),
+      purchases:(r.purchases||[]).slice(0,10),
+      activity:r.activity||{}})),
+    recentEvents:(store.playerEvents||[]).slice(-100).reverse(),
+    recentChat:[...(store.worldChat||[]).slice(-20),
+      ...(store.communityChat||[]).slice(-20)]
+      .sort((a,b)=>(b.ts||b.at||0)-(a.ts||a.at||0)).slice(0,30),
+    note:"IMEI/MAC/raw Android ID aaj ke Android me aam app ko "+
+      "nahi milte; device id hash roop me hai."};
+}
+
 const server = http.createServer((req, res) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
@@ -8469,6 +8621,34 @@ const server = http.createServer((req, res) => {
   if (pathname === "/admin/site-analytics") {
     if (!adminReadGate(req, res)) return;
     sendJson(res, siteAnalyticsSummary()); return;
+  }
+
+  if (pathname === "/player-data" && req.method === "POST") {
+    let body = "", tooBig = false;
+    req.on("data", (c) => { body += c;
+      if (body.length > 65536) { tooBig = true; req.destroy(); } });
+    req.on("end", () => {
+      if (tooBig) return;
+      let d = null;
+      try { d = JSON.parse(body || "{}"); } catch (e) {}
+      if (!d || typeof d !== "object") {
+        sendJsonStatus(res, 400, { ok: false, error: "bad json" });
+        return;
+      }
+      const out = pdRecord(req, d);
+      if (!out) {
+        sendJsonStatus(res, 401, { ok: false,
+          error: "unknown player or bad token" });
+        return;
+      }
+      sendJson(res, out);
+    });
+    req.on("error", () => {});
+    return;
+  }
+  if (pathname === "/admin/player-data") {
+    if (!adminReadGate(req, res)) return;
+    sendJson(res, pdSummary()); return;
   }
   if (pathname === "/messages" && req.method === "GET") {
     /* public: game client inbox (Official Rewards/Event/Notice) */
