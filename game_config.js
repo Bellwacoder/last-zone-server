@@ -16,9 +16,10 @@
      schema (participation 50 coins, kill 20, win 200 ~ old
      placement term at #1, top10 100; rank kill 10, win 100,
      top10 91 ~ old 101-placement; xp was 0 before)
-   - welcome/nameChange/referral/dailyLogin: no prior system,
-     defaults keep current behaviour (0 / 0 / off) except
-     dailyLogin rewards (new, modest ladder).
+   - welcome/nameChange/dailyLogin: no prior system, defaults
+     keep current behaviour (0 / 0 / off) except dailyLogin
+     rewards (new, modest ladder). referral asal system hai
+     (boss 2 Jan 2027): default dono ko 500 coins.
    ============================================================ */
 
 const SECTIONS = ["missions", "storeSale", "granitePacks",
@@ -160,8 +161,8 @@ function defaultGameConfig() {
     character: { run_speed_scale: 1, jump_scale: 1, swim_scale: 1 },
     grenade: { frag_damage: 180, frag_radius: 8, smoke_duration: 12,
       flash_duration: 1.2, molotov_damage: 130, molotov_radius: 5 },
-    referral: { enabled: false, inviter_coins: 0, invitee_coins: 0 },
-    matchmaking: { wait_min_sec: 10, wait_max_sec: 13,
+    referral: { enabled: true, inviter_coins: 500, invitee_coins: 500 },
+    matchmaking: { wait_min_sec: 4, wait_max_sec: 5,
       max_timer_min: 5 },
     spawnIsland: { timer_sec: 30 },
     /* Early leaver penalty (owner 30 Dec 2026, PUBG/Free Fire
@@ -528,6 +529,13 @@ function validateMatchmaking(v) {
     max_timer_min: ["num", 0.01, 30]
   }, "matchmaking");
   if (r.error) return r;
+  /* Boss 2 Jan 2027 18:54 IST: purana default 10-13s fake
+     timer ab 4-5s. Stored config me purana default pada ho
+     to migration se 4/5; Admin ka aur custom number chalega. */
+  if (r.value.wait_min_sec === 10 && r.value.wait_max_sec === 13) {
+    r.value.wait_min_sec = 4;
+    r.value.wait_max_sec = 5;
+  }
   if (r.value.wait_max_sec < r.value.wait_min_sec)
     return err("matchmaking.wait_max_sec must be >= wait_min_sec");
   if (r.value.max_timer_min * 60 < r.value.wait_min_sec)
@@ -681,6 +689,12 @@ function normalizeStored(stored) {
   const defaults = defaultGameConfig();
   if (!isObj(stored)) return defaults;
   const out = clone(defaults);
+  /* Referral migration (2 Jan 2027): purana dummy default
+     (band + 0/0) stored hai to asal default lage; Admin ne
+     jaan-boojh kar kuch aur set kiya ho to wahi rahega. */
+  if (isObj(stored.referral) && stored.referral.enabled === false &&
+      !stored.referral.inviter_coins && !stored.referral.invitee_coins)
+    delete stored.referral;
   for (const k of SECTIONS) {
     if (!(k in stored)) continue;
     const r = validateSection(k, stored[k]);

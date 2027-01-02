@@ -61,12 +61,14 @@
    ============================================================ */
 "use strict";
 const http = require("http");
+const https = require("https");
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const GameConfig = require("./game_config.js");
 const RankSystem = require("./rank_system.js");
 const Fcm = require("./fcm.js");
+const RestrictedNames = require("./restricted_names.js");
 
 const PORT = parseInt(process.env.PORT || "8787", 10);
 const HOST = process.env.HOST || "0.0.0.0";
@@ -77,7 +79,7 @@ const DATA_FILE = process.env.DATA_FILE ||
     : path.join(__dirname, "data-" + ROLE + ".json"));
 const MAX_ROOM = 4; /* one squad */
 const GRACE_MS = 120000; /* reconnect window mid-match (network drop) */
-const VERSION = "2.34.0";
+const VERSION = "2.45.0";
 /* Knockdown bleed-out (owner 30 Dec 2026): PUBG Mobile rate —
    1st knock 120s, 2nd 77s, 3rd 50s, 4th 35s, 5th+ 21s.
    Client knock_bleed.gd me wahi table hai; bleed = bacha samay
@@ -94,7 +96,7 @@ function startKnock(e) {
   e.bleed = knockBleedSeconds(e.knockCount);
 }
 const CAPS = ["auth", "cloud", "authdmg", "party", "voice", "google", "reset", "admin", "messages", "worldchat", "redeem", "catalog", "control", "events", "bans", "mailbox", "matchmaking70", "store", "missions", "pass", "leaderboard", "spectate", "avatar", "fcm", "servermode", "passconfig", "gameconfig", "suspend", "gaminguid", "matchmakingpool", "billboard", "adminstats", "lobbymusic", "mailinbox", "frienddm", "giftcoins", "matchhistory", "equippedsync", "tdm4v4", "rankedflag", "anticheat", "zoneauth", "communitychat", "contentupdate", "matchsim",
-  "earlyleaver", "merit", "rejoinpopup", "fcmpush", "sociallinks", "rejoinleaderboard", "ranksystem", "rankrewards", "offlinepush", "teammateinspect", "newmaplaunch", "match70", "modecounts", "weaponswap", "zonefix", "hudcloud", "relayfix", "hudlastupload", "matchid", "crashreport", "historymatchid", "stacktrace", "websiteanalytics","websiteanalytics2","playerdata","playercrashes","voicereport"];
+  "earlyleaver", "merit", "rejoinpopup", "fcmpush", "sociallinks", "rejoinleaderboard", "ranksystem", "rankrewards", "offlinepush", "teammateinspect", "newmaplaunch", "match70", "modecounts", "weaponswap", "zonefix", "hudcloud", "relayfix", "hudlastupload", "matchid", "crashreport", "historymatchid", "stacktrace", "websiteanalytics","websiteanalytics2","playerdata","playercrashes","voicereport","playerreport","bugreport","englishnickname","bugdetail","restrictednickname","autobugreport","referral","starttimer5","watchads", "defaultbalance5"];
 const MODES = ["classic", "quick", "longshot", "tdm"];
 const MAPS = ["last", "desert", "snow", "small", "volcano"];
 const SESSION_MS = 180 * 24 * 3600 * 1000;
@@ -158,7 +160,9 @@ let store = { players: {}, friends: {}, requests: {}, aliases: {},
   bans: {}, mutes: {}, gameControl: null, events: [],
   playerMailbox: {}, audit: [], matchHistory: {}, crashReports: [],
   siteVisits: [], playerData: {}, playerEvents: [],
-  voiceReports: [] };
+  voiceReports: [], referrals: { byUid: {}, codes: {} },
+  watchAds: { byUid: {}, sessions: {}, transactions: {},
+    globalByUid: {}, globalTransactions: {} } };
 try {
   const raw = JSON.parse(fs.readFileSync(DATA_FILE, "utf8"));
   if (raw && typeof raw === "object") store = Object.assign(store, raw);
@@ -175,6 +179,22 @@ try {
   if (!store.playerData || typeof store.playerData !== "object" || Array.isArray(store.playerData)) store.playerData = {};
   if (!Array.isArray(store.playerEvents)) store.playerEvents = [];
   if (!Array.isArray(store.voiceReports)) store.voiceReports = [];
+  if (!store.referrals || typeof store.referrals !== "object" ||
+      Array.isArray(store.referrals))
+    store.referrals = { byUid: {}, codes: {} };
+  if (!store.referrals.byUid || typeof store.referrals.byUid !== "object")
+    store.referrals.byUid = {};
+  if (!store.referrals.codes || typeof store.referrals.codes !== "object")
+    store.referrals.codes = {};
+  if (!store.watchAds || typeof store.watchAds !== "object" ||
+      Array.isArray(store.watchAds))
+    store.watchAds = { byUid: {}, sessions: {}, transactions: {},
+      globalByUid: {}, globalTransactions: {} };
+  ["byUid", "sessions", "transactions", "globalByUid",
+   "globalTransactions"].forEach((k) => {
+    if (!store.watchAds[k] || typeof store.watchAds[k] !== "object" ||
+        Array.isArray(store.watchAds[k])) store.watchAds[k] = {};
+  });
   ["bans", "mutes", "playerMailbox", "matchHistory"].forEach((k) => {
     if (!store[k] || typeof store[k] !== "object" || Array.isArray(store[k]))
       store[k] = {};
@@ -222,11 +242,15 @@ function cleanName(n) {
 }
 /* ---------- unique nicknames (v2.9.0, owner order) ----------
    Atomic registry store.names[lowercase] = uid (single-threaded
-   check+claim, case-insensitive, trimmed, 3-16 letters/numbers/
-   underscore). Deleted account names stay in
+   check+claim, case-insensitive, trimmed, 3-16 English letters
+   only — boss order 2 Jan 2027, number/symbol/Hindi band).
+   Deleted account names stay in
    store.reservedNames for 90 days, then freed lazily.
    Guest default GrenytePlayer -> GrenytePlayer2, 3, ... */
-const NAME_TAKEN_MSG = "This nickname is not available";
+/* Boss order 2 Jan 2027: galat/restricted naam ho ya pehle
+   se kisi aur ke paas wala, player ko notice hamesha ek hi
+   — THIS NAME IS NOT AVAILABLE. */
+const NAME_TAKEN_MSG = "THIS NAME IS NOT AVAILABLE";
 /* login usernames being registered right now (async hash
    window); nickname registry is separate, new accounts
    start with nickname null */
@@ -234,7 +258,89 @@ const pendingUsernames = new Set();
 const NAME_RESERVE_MS = 90 * 24 * 3600 * 1000;
 function normalizeNickname(n) {
   const s = String(n || "").trim();
-  return /^[A-Za-z0-9_]{3,16}$/.test(s) ? s : null;
+  return /^[A-Za-z]{3,16}$/.test(s) ? s : null;
+}
+/* Restricted nickname system (boss order 2 Jan 2027): asal
+   shabd restricted_names.js me (2,787), akshar-badle roop
+   normalize se pakde jate hain — dohre akshar ek, rn=m,
+   vv=w, cl=d, i/l badli, awaaz-badli (ph=f, c=k, z=j, v=b,
+   q=g, bh/ch/dh/gh/jh/kh/sh/th ka h gayab). Lambe shabd
+   (normalize 5+) naam me kahin bhi, chhote sirf shuru/
+   aakhir/poora naam — Assassin/Classic/Kumar jaise saaf
+   naam whitelist se bachte hain. Game me bilkul wahi system
+   hai; server aakhri faisla hai, phone chaalaki se bhi
+   galat naam nahi banega. Kaunsa shabd pakda, player ko
+   kabhi mat batao. */
+const NAME_NOT_ALLOWED_MSG = "THIS NAME IS NOT AVAILABLE";
+function nicknameNormalize(s) {
+  let t = String(s || "").toLowerCase()
+    .replace(/rn/g, "m").replace(/vv/g, "w")
+    .replace(/cl/g, "d").replace(/ph/g, "f");
+  let out = "";
+  for (const ch0 of t) {
+    let ch = ch0;
+    if (ch === "h" && out &&
+        "bcdgjkst".includes(out[out.length - 1]))
+      continue;
+    if (ch === "c") ch = "k";
+    else if (ch === "z") ch = "j";
+    else if (ch === "v") ch = "b";
+    else if (ch === "q") ch = "g";
+    if (out && out[out.length - 1] === ch) continue;
+    out += ch;
+  }
+  return out;
+}
+const RESTRICTED_NORM = [];
+const RESTRICTED_RAW_SHORT = [];
+{
+  const seen = new Set();
+  for (const w of RestrictedNames.WORDS.split(" ").filter(Boolean)) {
+    const n = nicknameNormalize(w);
+    if (n.length >= 2 && !seen.has(n)) {
+      seen.add(n); RESTRICTED_NORM.push(n);
+    }
+    if (w.length <= 4) RESTRICTED_RAW_SHORT.push(w);
+  }
+}
+const RESTRICTED_WHITELIST =
+  RestrictedNames.WHITELIST.split(" ").filter(Boolean);
+function restrictedForm(n, raw) {
+  for (const b of RESTRICTED_NORM) {
+    if (b.length >= 5) {
+      if (n.includes(b)) return true;
+    } else if (b.length === 4) {
+      if (n === b || n.startsWith(b) || n.endsWith(b))
+        return true;
+    } else if (b.length === 3) {
+      if (n === b || n.startsWith(b)) return true;
+    }
+  }
+  for (const w of RESTRICTED_RAW_SHORT)
+    if (raw === w || raw.startsWith(w) || raw.endsWith(w))
+      return true;
+  return false;
+}
+function nicknameRestricted(raw) {
+  const low = String(raw || "").trim().toLowerCase();
+  for (const w of RESTRICTED_WHITELIST) {
+    if (low === w) return false;
+    if (low.startsWith(w)) {
+      const rest = low.slice(w.length);
+      return rest.length >= 3
+        ? nicknameRestricted(rest) : false;
+    }
+  }
+  const variants = new Set([low]);
+  for (let i = 0; i < low.length; i++) {
+    if (low[i] === "i")
+      variants.add(low.slice(0, i) + "l" + low.slice(i + 1));
+    else if (low[i] === "l")
+      variants.add(low.slice(0, i) + "i" + low.slice(i + 1));
+  }
+  for (const v of variants)
+    if (restrictedForm(nicknameNormalize(v), v)) return true;
+  return false;
 }
 function reservedNames() {
   if (!store.reservedNames ||
@@ -261,8 +367,10 @@ function defaultGuestName(uid) {
     if (store.names[k] === uid)
       return (store.players[uid] || {}).name || k;
   if (!nameTaken("GrenytePlayer", uid)) return "GrenytePlayer";
-  for (let n = 2; ; n++) {
-    const cand = "GrenytePlayer" + n;
+  for (let n = 1; ; n++) {
+    let suffix = "", x = n;
+    while (x > 0) { x--; suffix = String.fromCharCode(65 + (x % 26)) + suffix; x = Math.floor(x / 26); }
+    const cand = "GrenytePlayer" + suffix;
     if (!nameTaken(cand, uid)) return cand;
   }
 }
@@ -271,7 +379,8 @@ function defaultGuestName(uid) {
    via set_name rejects instead, see tryClaimName). */
 function uniqueName(desired, uid) {
   const raw = String(desired || "").trim();
-  if (!raw || /^(player|grenyteplayer)$/i.test(raw))
+  if (!raw || /^(player|grenyteplayer)$/i.test(raw) ||
+      nicknameRestricted(raw))
     return defaultGuestName(uid);
   let base = cleanName(raw).replace(/\s+/g, "_");
   if (!nameTaken(base, uid)) return base;
@@ -299,7 +408,10 @@ function tryClaimName(name, uid) {
   const clean = normalizeNickname(name);
   if (!clean)
     return { ok: false, code: "invalid_name",
-      msg: "Name must be 3-16 letters, numbers or underscore" };
+      msg: "Name must be 3-16 English letters only" };
+  if (nicknameRestricted(clean))
+    return { ok: false, code: "name_not_allowed",
+      msg: NAME_NOT_ALLOWED_MSG };
   if (nameTaken(clean, uid))
     return { ok: false, code: "name_taken", msg: NAME_TAKEN_MSG };
   claimName(clean, uid);
@@ -311,7 +423,11 @@ function nicknameAvailability(name, uid) {
   if (!want)
     return { name: String(name || "").trim(), available: false,
       reason: "invalid", code: "invalid_name",
-      msg: "Name must be 3-16 letters, numbers or underscore" };
+      msg: "Name must be 3-16 English letters only" };
+  if (nicknameRestricted(want))
+    return { name: want, available: false,
+      reason: "not_allowed", code: "name_not_allowed",
+      msg: NAME_NOT_ALLOWED_MSG };
   if (nameTaken(want, uid || null))
     return { name: want, available: false, reason: "taken",
       code: "name_taken", msg: NAME_TAKEN_MSG };
@@ -2396,7 +2512,9 @@ function statsOf(uid) {
 function balanceOf(uid) {
   v27Store();
   if (!store.balances[uid])
-    store.balances[uid] = { coins: 0, granite: 0, init: false };
+    /* Naya player default (boss 2 Jan 2027 19:57 IST): 5 coins + 5 GRANITE.
+       Purana 12,540/860 band. */
+    store.balances[uid] = { coins: 5, granite: 5, init: false };
   return store.balances[uid];
 }
 /* Real player = account or a player record that has connected.
@@ -3586,7 +3704,8 @@ function bumpPeriod(uid, base, n) {
   st["w_" + base] = (st["w_" + base] || 0) + n;
 }
 /* Matchmaking pool (owner logic): first join opens pool with
-   random wait_min..wait_max sec window (default 10-13s). Few
+   random wait_min..wait_max sec window (default 4-5s,
+   boss 2 Jan 2027 18:54 IST: 13s tak ka fake timer 5s tak). Few
    players (mode ke kul ke aadhe se kam: Classic <35, Quick
    <20, Longshot <15) at window end -> start, bots fill to
    mode capacity (70/40/30/8). Many players: keep collecting
@@ -3597,9 +3716,9 @@ function matchmakingConfig() {
   const c = gameConfig().matchmaking || {};
   return {
     waitMinMs: MATCH_WAIT_MS !== null ? MATCH_WAIT_MS
-      : Math.round((Number(c.wait_min_sec) || 10) * 1000),
+      : Math.round((Number(c.wait_min_sec) || 4) * 1000),
     waitMaxMs: MATCH_WAIT_MS !== null ? MATCH_WAIT_MS
-      : Math.round((Number(c.wait_max_sec) || 13) * 1000),
+      : Math.round((Number(c.wait_max_sec) || 5) * 1000),
     capMs: Math.round((Number(c.max_timer_min) || 5) * 60000)
   };
 }
@@ -4462,8 +4581,12 @@ function handleV27(conn, m, room, me) {
          uske baad server hi asal balance hai (hack rok). */
       const bal = balanceOf(uid);
       if (!bal.init) {
-        bal.coins = Math.max(0, Math.min(10000000, m.coins | 0));
-        bal.granite = Math.max(0, Math.min(1000000, m.granite | 0));
+        /* Client ke bheje number par bharosa nahi (boss 2 Jan 2027
+           19:57 IST): naya player server se 5 coins + 5 GRANITE.
+           balanceOf ne default de diya hai; pehle se mila reward
+           (5 se upar) waisa hi rahega, purana 12,540/860 nahi aayega. */
+        bal.coins = Math.max(5, Number(bal.coins) || 0);
+        bal.granite = Math.max(5, Number(bal.granite) || 0);
         bal.init = true; saveStore();
       }
       sendProgress(conn);
@@ -4852,7 +4975,6 @@ function resolvePushTarget(who) {
    naam + URL hai, koi secret/token kabhi nahi. Add karne se pehle
    server khud naye server ka /health + /game-status test karta hai,
    galat/band URL reject ho jata hai. */
-const https = require("https");
 function serverList() {
   if (!Array.isArray(store.servers)) store.servers = [];
   if (!store.servers.length) {
@@ -5139,19 +5261,10 @@ function handle(conn, m) {
           name: String(m.name || "").trim() });
         break;
       }
-      const want = normalizeNickname(m.name);
-      const available = !!want &&
-        !nameTaken(want, conn.playerId);
-      send(conn, { t: "name_result", check: true, available,
-        reason: available ? "available"
-          : (!want ? "invalid" : "taken"),
-        code: available ? null
-          : (!want ? "invalid_name" : "name_taken"),
-        msg: available ? ""
-          : (!want
-            ? "Name must be 3-16 letters, numbers or underscore"
-            : NAME_TAKEN_MSG),
-        name: want || String(m.name || "").trim() });
+      const avail = nicknameAvailability(m.name, conn.playerId);
+      send(conn, { t: "name_result", check: true,
+        available: avail.available, reason: avail.reason,
+        code: avail.code, msg: avail.msg, name: avail.name });
       break;
     }
     case "set_name":
@@ -5162,7 +5275,13 @@ function handle(conn, m) {
       if (!want) {
         send(conn, { t: "name_result", ok: false,
           code: "invalid_name", name: conn.name,
-          msg: "Name must be 3-16 letters, numbers or underscore" });
+          msg: "Name must be 3-16 English letters only" });
+        break;
+      }
+      if (nicknameRestricted(want)) {
+        send(conn, { t: "name_result", ok: false,
+          code: "name_not_allowed", name: conn.name,
+          msg: NAME_NOT_ALLOWED_MSG });
         break;
       }
       if (nameTaken(want, conn.playerId)) {
@@ -5184,7 +5303,7 @@ function handle(conn, m) {
         : (playerRec.name || null);
       const firstNickname = !currentNick ||
         (!accRec && !playerRec.nicknameChosen &&
-          /^GrenytePlayer\d*$/i.test(currentNick));
+          /^GrenytePlayer[A-Za-z]*$/i.test(currentNick));
       const sameName = !!currentNick &&
         final.toLowerCase() === currentNick.toLowerCase();
       const namePrice = gameConfig().nameChange.price_granite;
@@ -6672,6 +6791,589 @@ function redeemView(e) {
     expired: !!(e.expiresAt && e.expiresAt <= now()),
     createdAt: e.createdAt };
 }
+
+/* ---------- referral (boss order 2 Jan 2027) ----------
+   Dummy page asal hua: har player ka apna code (CF-XXXXXX),
+   dost code dale to DONO ko coins, hisaab server par
+   (store.referrals + store.balances). Nakli rok: ek account
+   zindagi me ek hi baar kisi ka code claim karega, khud ka
+   code nahi, ek hi device (device/android id hash ek jaisa)
+   wale do account ek dusre ko reward nahi de sakte, banned
+   account nahi, claim try rate-limit, inviter ko reward
+   pehle 100 doston tak. Reward Admin game-config referral
+   section se (default dono ko 500 coins). */
+const REFERRAL_MAX_REWARDED_FRIENDS = 100;
+function referralStore() {
+  if (!store.referrals || typeof store.referrals !== "object" ||
+      Array.isArray(store.referrals))
+    store.referrals = { byUid: {}, codes: {} };
+  if (!store.referrals.byUid) store.referrals.byUid = {};
+  if (!store.referrals.codes) store.referrals.codes = {};
+  return store.referrals;
+}
+function referralCfg() {
+  const r = (gameConfig() && gameConfig().referral) || {};
+  const amt = (v) => Math.max(0, Math.min(100000000,
+    Math.floor(Number(v) || 0)));
+  return { enabled: r.enabled !== false,
+    inviter: amt(r.inviter_coins), invitee: amt(r.invitee_coins) };
+}
+function referralOf(uid) {
+  const rs = referralStore();
+  let rec = rs.byUid[uid];
+  if (!rec || typeof rec !== "object") {
+    rec = { code: "", referredBy: null, claimedAt: null,
+      friends: [], earned: 0, createdAt: now() };
+    rs.byUid[uid] = rec;
+  }
+  if (!Array.isArray(rec.friends)) rec.friends = [];
+  if (!rec.code || rs.codes[rec.code] !== uid) {
+    const abc = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+    let code = "";
+    do {
+      code = "CF-";
+      for (let i = 0; i < 6; i++)
+        code += abc[crypto.randomInt(0, abc.length)];
+    } while (rs.codes[code] && rs.codes[code] !== uid);
+    if (rec.code && rs.codes[rec.code] === uid)
+      delete rs.codes[rec.code];
+    rec.code = code;
+    rs.codes[code] = uid;
+    saveStore();
+  }
+  return rec;
+}
+function referralView(uid) {
+  const rec = referralOf(uid);
+  const cfg = referralCfg();
+  return { code: rec.code, enabled: cfg.enabled,
+    inviter_coins: cfg.inviter, invitee_coins: cfg.invitee,
+    friends: rec.friends.length, earned: rec.earned || 0,
+    referred: !!rec.referredBy };
+}
+function normReferralCode(c) {
+  const raw = String(c || "").toUpperCase().replace(/[\s]/g, "");
+  const m = raw.match(/^(?:CF-?)?([A-Z0-9]{6})$/);
+  return m ? "CF-" + m[1] : null;
+}
+const referralHits = new Map();
+function referralRateOk(req) {
+  const ip = String(req.headers["x-forwarded-for"] ||
+    req.socket.remoteAddress || "").split(",")[0].trim();
+  const t = now();
+  const arr = (referralHits.get(ip) || []).filter((x) => t - x < 60000);
+  if (arr.length >= 12) { referralHits.set(ip, arr); return false; }
+  arr.push(t); referralHits.set(ip, arr);
+  if (referralHits.size > 5000) referralHits.clear();
+  return true;
+}
+function referralSameDevice(a, b) {
+  const pa = (store.playerData || {})[a] || {};
+  const pb = (store.playerData || {})[b] || {};
+  return !!((pa.deviceIdHash && pa.deviceIdHash === pb.deviceIdHash) ||
+    (pa.androidIdHash && pa.androidIdHash === pb.androidIdHash));
+}
+function referralPush(uid, adj) {
+  const conn = clients.get(uid);
+  if (!conn) return;
+  send(conn, { t: "admin_currency", currency: "coins",
+    balance: adj.balance, balances: adj.balances });
+  sendProgress(conn);
+}
+
+/* ---------- WATCH ADS / AdMob rewarded (boss order 2 Jan 2027) ----------
+   Din me zyada se zyada 5 rewarded ad, har asal ad par 5 GRANITE.
+   Hisaab sirf server par hai. Game pehle ek-baar-wala session
+   (nonce) leta hai, ad me user_id + custom_data=nonce jata hai,
+   aur GRANITE tabhi judta hai jab Google ka signed SSV callback
+   yahan signature verify karke aaye. Client ka "reward mila"
+   callback kabhi balance nahi badhata, isliye modified game
+   nakli reward nahi bana sakta. Ek session aur ek Google
+   transaction_id sirf ek baar credit hota hai.
+   Din ka reset India samay (Asia/Kolkata) aadhi raat par hai.
+   AdMob SSV callback ek hi URL par aata hai (Belmo), jabki game
+   failover se Railway par bhi session bana sakta hai. Isliye
+   callback paane wala server session na mile to wahi signed
+   callback dusre apne server ko bhejta hai; dusra server bhi
+   Google signature khud verify karke hi credit karta hai. */
+const WATCH_ADS_DAILY_LIMIT = 5;
+const WATCH_ADS_REWARD_GRANITE = 5;
+const WATCH_ADS_SESSION_MS = 15 * 60 * 1000;
+const ADMOB_APP_ID = "ca-app-pub-8798847759539304~6041296442";
+const ADMOB_REWARDED_AD_UNIT_ID =
+  "ca-app-pub-8798847759539304/7525768504";
+const ADMOB_REWARDED_AD_UNIT_SUFFIX = "7525768504";
+const ADMOB_SSV_KEYS_URL = process.env.ADMOB_SSV_KEYS_URL ||
+  "https://gstatic.com/admob/reward/verifier-keys.json";
+const WATCH_ADS_CANONICAL =
+  process.env.WATCH_ADS_CANONICAL === "1" || ROLE === "backup";
+const WATCH_ADS_PEER_URL = Object.prototype.hasOwnProperty.call(
+    process.env, "WATCH_ADS_PEER_URL")
+  ? String(process.env.WATCH_ADS_PEER_URL || "").replace(/\/$/, "")
+  : (ROLE === "backup"
+      ? "https://last-zone-server-production.up.railway.app"
+      : "https://last-zone-backup-d132.onbelmo.uk");
+function watchAdsStore() {
+  if (!store.watchAds || typeof store.watchAds !== "object" ||
+      Array.isArray(store.watchAds))
+    store.watchAds = { byUid: {}, sessions: {}, transactions: {},
+      globalByUid: {}, globalTransactions: {} };
+  ["byUid", "sessions", "transactions", "globalByUid",
+   "globalTransactions"].forEach((k) => {
+    if (!store.watchAds[k] || typeof store.watchAds[k] !== "object" ||
+        Array.isArray(store.watchAds[k])) store.watchAds[k] = {};
+  });
+  return store.watchAds;
+}
+function watchAdsDayKey(t) {
+  return new Date((t || now()) + 19800000).toISOString().slice(0, 10);
+}
+function watchAdsResetAt(day) {
+  const p = String(day || watchAdsDayKey()).split("-").map(Number);
+  return Date.UTC(p[0], p[1] - 1, p[2]) - 19800000 + 86400000;
+}
+function watchAdsRecord(uid) {
+  const wa = watchAdsStore();
+  let rec = wa.byUid[uid];
+  if (!rec || typeof rec !== "object" || Array.isArray(rec)) {
+    rec = { days: {}, totalCredited: 0, totalGranite: 0 };
+    wa.byUid[uid] = rec;
+  }
+  if (!rec.days || typeof rec.days !== "object" ||
+      Array.isArray(rec.days)) rec.days = {};
+  return rec;
+}
+function watchAdsDayRecord(uid, day) {
+  const rec = watchAdsRecord(uid);
+  let d = rec.days[day];
+  if (!d || typeof d !== "object" || Array.isArray(d)) {
+    d = { credited: 0, lastCreditedAt: 0 };
+    rec.days[day] = d;
+  }
+  d.credited = Math.max(0, Math.floor(Number(d.credited) || 0));
+  return d;
+}
+function watchAdsCleanup() {
+  const wa = watchAdsStore(), t = now();
+  let changed = false;
+  for (const [id, sess] of Object.entries(wa.sessions)) {
+    if (!sess || typeof sess !== "object") {
+      delete wa.sessions[id]; changed = true; continue;
+    }
+    if (sess.state === "pending" && sess.expiresAt <= t) {
+      sess.state = "expired"; changed = true;
+    }
+    const base = sess.creditedAt || sess.cancelledAt ||
+      sess.expiresAt || sess.createdAt || 0;
+    if (base && t - base > 7 * 86400000) {
+      delete wa.sessions[id]; changed = true;
+    }
+  }
+  for (const [id, tx] of Object.entries(wa.transactions)) {
+    if (!tx || t - (tx.creditedAt || 0) > 90 * 86400000) {
+      delete wa.transactions[id]; changed = true;
+    }
+  }
+  for (const [id, tx] of Object.entries(wa.globalTransactions || {})) {
+    if (!tx || t - (tx.createdAt || tx.creditedAt || 0) >
+        90 * 86400000) {
+      delete wa.globalTransactions[id]; changed = true;
+    }
+  }
+  const oldDay = watchAdsDayKey(t - 90 * 86400000);
+  for (const rec of [...Object.values(wa.byUid),
+      ...Object.values(wa.globalByUid || {})]) {
+    if (!rec || !rec.days) continue;
+    for (const day of Object.keys(rec.days)) {
+      if (day < oldDay) { delete rec.days[day]; changed = true; }
+    }
+  }
+  if (changed) saveStore();
+}
+
+function watchAdsGlobalRecord(uid) {
+  const wa = watchAdsStore();
+  let rec = wa.globalByUid[uid];
+  if (!rec || typeof rec !== "object" || Array.isArray(rec)) {
+    rec = { days: {} }; wa.globalByUid[uid] = rec;
+  }
+  if (!rec.days || typeof rec.days !== "object" ||
+      Array.isArray(rec.days)) rec.days = {};
+  return rec;
+}
+function watchAdsGlobalDay(uid, day) {
+  const rec = watchAdsGlobalRecord(uid);
+  let d = rec.days[day];
+  if (!d || typeof d !== "object" || Array.isArray(d)) {
+    d = { credited: 0 }; rec.days[day] = d;
+  }
+  d.credited = Math.max(0, Math.floor(Number(d.credited) || 0));
+  return d;
+}
+function watchAdsGlobalUsed(uid, day, exceptTx) {
+  const wa = watchAdsStore();
+  let used = watchAdsGlobalDay(uid, day).credited;
+  for (const [id, tx] of Object.entries(wa.globalTransactions)) {
+    if (id !== exceptTx && tx && tx.uid === uid && tx.day === day &&
+        tx.state === "pending") used++;
+  }
+  return used;
+}
+function watchAdsGlobalRelease(txId) {
+  const wa = watchAdsStore();
+  const tx = wa.globalTransactions[txId];
+  if (tx && tx.state === "pending") {
+    delete wa.globalTransactions[txId]; saveStore();
+  }
+}
+function watchAdsGlobalMarkCredited(txId) {
+  const wa = watchAdsStore();
+  const tx = wa.globalTransactions[txId];
+  if (!tx || tx.state === "credited") return;
+  tx.state = "credited"; tx.creditedAt = now();
+  watchAdsGlobalDay(tx.uid, tx.day).credited++;
+  saveStore();
+}
+function watchAdsCounts(uid, day) {
+  const wa = watchAdsStore(), t = now();
+  const used = watchAdsDayRecord(uid, day).credited;
+  let reserved = 0;
+  for (const sess of Object.values(wa.sessions)) {
+    if (sess && sess.uid === uid && sess.day === day &&
+        sess.state === "pending" && sess.expiresAt > t) reserved++;
+  }
+  return { used, reserved,
+    remaining: Math.max(0, WATCH_ADS_DAILY_LIMIT - used - reserved) };
+}
+function watchAdsView(uid) {
+  const day = watchAdsDayKey();
+  const c = watchAdsCounts(uid, day);
+  const bal = balanceView(uid);
+  return { day, timezone: "Asia/Kolkata",
+    resetAt: watchAdsResetAt(day), limit: WATCH_ADS_DAILY_LIMIT,
+    reward: WATCH_ADS_REWARD_GRANITE, used: c.used,
+    reserved: c.reserved, remaining: c.remaining,
+    granite: bal.granite, balances: bal };
+}
+function watchAdsSessionView(sess) {
+  return { sessionId: sess.id, state: sess.state,
+    credited: sess.state === "credited",
+    amount: sess.state === "credited" ? WATCH_ADS_REWARD_GRANITE : 0,
+    createdAt: sess.createdAt, expiresAt: sess.expiresAt,
+    creditedAt: sess.creditedAt || 0 };
+}
+function watchAdsPush(uid, adj) {
+  const conn = clients.get(uid);
+  if (!conn || !adj) return;
+  send(conn, { t: "admin_currency", currency: "granite",
+    balance: adj.balance, balances: adj.balances });
+  sendProgress(conn);
+}
+const watchAdsHits = new Map();
+function watchAdsRateOk(req, uid) {
+  const ip = String(req.headers["x-forwarded-for"] ||
+    req.socket.remoteAddress || "").split(",")[0].trim();
+  const key = ip + "|" + uid, t = now();
+  const arr = (watchAdsHits.get(key) || [])
+    .filter((x) => t - x < 60000);
+  if (arr.length >= 40) { watchAdsHits.set(key, arr); return false; }
+  arr.push(t); watchAdsHits.set(key, arr);
+  if (watchAdsHits.size > 5000) watchAdsHits.clear();
+  return true;
+}
+let admobSsvKeyCache = { fetchedAt: 0, keys: new Map() };
+function admobSsvKeysFromJson(data) {
+  const out = new Map();
+  const rows = data && Array.isArray(data.keys) ? data.keys : [];
+  for (const row of rows) {
+    if (!row) continue;
+    const id = String(row.keyId ?? row.key_id ?? "");
+    let pem = String(row.pem || "");
+    if (!pem && row.base64) {
+      const b64 = String(row.base64).replace(/\s/g, "");
+      const lines = b64.match(/.{1,64}/g) || [];
+      pem = "-----BEGIN PUBLIC KEY-----\n" + lines.join("\n") +
+        "\n-----END PUBLIC KEY-----";
+    }
+    if (/^[0-9]+$/.test(id) && pem.includes("PUBLIC KEY"))
+      out.set(id, pem);
+  }
+  return out;
+}
+function fetchJsonUrl(url, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let u;
+    try { u = new URL(url); } catch (e) { reject(e); return; }
+    const lib = u.protocol === "http:" ? http : https;
+    const req = lib.get(u, { headers: { Accept: "application/json" } },
+      (res) => {
+        const chunks = []; let size = 0;
+        res.on("data", (c) => {
+          size += c.length;
+          if (size > 262144) { req.destroy(new Error("too big")); return; }
+          chunks.push(c);
+        });
+        res.on("end", () => {
+          if (res.statusCode !== 200) {
+            reject(new Error("http " + res.statusCode)); return;
+          }
+          try {
+            resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+          } catch (e) { reject(e); }
+        });
+      });
+    req.setTimeout(timeoutMs || 5000,
+      () => req.destroy(new Error("timeout")));
+    req.on("error", reject);
+  });
+}
+async function admobSsvPublicKey(keyId) {
+  if (process.env.ADMOB_SSV_KEYS_JSON) {
+    const keys = admobSsvKeysFromJson(
+      JSON.parse(process.env.ADMOB_SSV_KEYS_JSON));
+    return keys.get(String(keyId)) || null;
+  }
+  if (process.env.ADMOB_SSV_PUBLIC_KEY_PEM &&
+      String(process.env.ADMOB_SSV_KEY_ID || "") === String(keyId))
+    return process.env.ADMOB_SSV_PUBLIC_KEY_PEM;
+  const age = now() - admobSsvKeyCache.fetchedAt;
+  if (admobSsvKeyCache.keys.has(String(keyId)) &&
+      age < 24 * 3600 * 1000)
+    return admobSsvKeyCache.keys.get(String(keyId));
+  if (!admobSsvKeyCache.keys.has(String(keyId)) &&
+      age < 5 * 60 * 1000 && admobSsvKeyCache.fetchedAt)
+    return null;
+  const data = await fetchJsonUrl(ADMOB_SSV_KEYS_URL, 5000);
+  const keys = admobSsvKeysFromJson(data);
+  if (!keys.size) throw new Error("no verifier keys");
+  admobSsvKeyCache = { fetchedAt: now(), keys };
+  return keys.get(String(keyId)) || null;
+}
+async function verifyAdmobSsv(rawQuery) {
+  const marker = "&signature=";
+  const at = rawQuery.lastIndexOf(marker);
+  if (at <= 0) return { ok: false, error: "missing signature" };
+  const signedContent = rawQuery.slice(0, at);
+  const tail = new URLSearchParams(rawQuery.slice(at + 1));
+  const params = new URLSearchParams(signedContent);
+  const signatureText = tail.get("signature") || "";
+  const keyId = tail.get("key_id") || params.get("key_id") || "";
+  if (!signatureText || !/^[0-9]+$/.test(keyId))
+    return { ok: false, error: "missing signature or key_id" };
+  /* Google kehta hai signature aur key_id hamesha aakhir me,
+     isi kram me aate hain. Kram badla ho to callback nakli hai. */
+  const tailText = rawQuery.slice(at + 1);
+  if (!/^signature=[^&]+&key_id=[0-9]+$/.test(tailText))
+    return { ok: false, error: "bad signature order" };
+  let signature;
+  try {
+    signature = Buffer.from(signatureText.replace(/-/g, "+")
+      .replace(/_/g, "/"), "base64");
+  } catch (e) { return { ok: false, error: "bad signature" }; }
+  if (!signature.length) return { ok: false, error: "bad signature" };
+  let pem;
+  try { pem = await admobSsvPublicKey(keyId); }
+  catch (e) { return { ok: false, retry: true,
+    error: "verifier keys unavailable" }; }
+  if (!pem) return { ok: false, error: "unknown key_id" };
+  let valid = false;
+  try {
+    valid = crypto.verify("sha256", Buffer.from(signedContent, "utf8"),
+      pem, signature);
+  } catch (e) { valid = false; }
+  if (!valid) return { ok: false, error: "signature mismatch" };
+  const get = (k) => params.get(k) || "";
+  return { ok: true, params: {
+    ad_network: get("ad_network"), ad_unit: get("ad_unit"),
+    custom_data: get("custom_data"), reward_amount: get("reward_amount"),
+    reward_item: get("reward_item"), timestamp: get("timestamp"),
+    transaction_id: get("transaction_id"), user_id: get("user_id"),
+    key_id: keyId } };
+}
+function forwardWatchAdsSsv(rawQuery, kind) {
+  return new Promise((resolve) => {
+    if (!WATCH_ADS_PEER_URL) { resolve(null); return; }
+    let u;
+    try {
+      u = new URL(WATCH_ADS_PEER_URL + "/admob/ssv?" + rawQuery);
+    } catch (e) { resolve(null); return; }
+    const lib = u.protocol === "http:" ? http : https;
+    const req = lib.get(u, { headers: {
+        Accept: "application/json",
+        "x-watch-ads-forwarded": kind || "session" } }, (res) => {
+      const chunks = []; let size = 0;
+      res.on("data", (c) => {
+        size += c.length;
+        if (size > 65536) { req.destroy(); return; }
+        chunks.push(c);
+      });
+      res.on("end", () => {
+        let data = null;
+        try { data = JSON.parse(Buffer.concat(chunks).toString("utf8")); }
+        catch (e) {}
+        resolve({ status: res.statusCode, data });
+      });
+    });
+    req.setTimeout(6000, () => req.destroy(new Error("timeout")));
+    req.on("error", () => resolve(null));
+  });
+}
+async function handleWatchAdsSsv(req, res, rawQuery) {
+  const verified = await verifyAdmobSsv(rawQuery);
+  if (!verified.ok) {
+    sendJsonStatus(res, verified.retry ? 503 : 400,
+      { ok: false, error: verified.error });
+    return;
+  }
+  const p = verified.params;
+  const unitOk = p.ad_unit === ADMOB_REWARDED_AD_UNIT_ID ||
+    p.ad_unit === ADMOB_REWARDED_AD_UNIT_SUFFIX;
+  if (!unitOk || Number(p.reward_amount) !== WATCH_ADS_REWARD_GRANITE ||
+      p.reward_item !== "GRANITE" || !p.transaction_id ||
+      p.transaction_id.length > 200 || !/^[0-9]+$/.test(p.timestamp)) {
+    sendJsonStatus(res, 400, { ok: false, error: "reward mismatch" });
+    return;
+  }
+  /* AdMob callback Belmo (canonical) par set hoga. Agar signed
+     callback galti se Railway par aa jaye to pehle canonical ko
+     bhejo, taaki din ke 5 wala kul hisaab ek hi jagah rahe.
+     Canonical wapas bheje tab forwarded header ke saath yahan
+     asal session credit hota hai. */
+  if (!WATCH_ADS_CANONICAL &&
+      req.headers["x-watch-ads-forwarded"] !== "session") {
+    const peer = await forwardWatchAdsSsv(rawQuery, "canonical");
+    if (peer && peer.status >= 200 && peer.status < 300 && peer.data) {
+      sendJson(res, peer.data); return;
+    }
+    sendJsonStatus(res, 503, { ok: false,
+      error: "canonical ad server unavailable" });
+    return;
+  }
+  watchAdsCleanup();
+  const wa = watchAdsStore();
+  let globalReserved = false;
+  if (WATCH_ADS_CANONICAL) {
+    /* Apna nonce hamesha 64 hex hai. Usse alag custom_data wala
+       signed callback AdMob ka URL-test ho sakta hai: 200 do,
+       GRANITE mat do, peer ko bhi mat bhejo. */
+    if (!/^[a-f0-9]{64}$/.test(p.custom_data) || !p.user_id) {
+      sendJson(res, { ok: true, credited: false, ignored: true,
+        amount: 0 });
+      return;
+    }
+    const oldGlobal = wa.globalTransactions[p.transaction_id];
+    if (oldGlobal && oldGlobal.state === "credited") {
+      sendJson(res, { ok: true, credited: false, duplicate: true,
+        amount: 0 });
+      return;
+    }
+    if (oldGlobal && oldGlobal.state === "rejected") {
+      sendJson(res, { ok: true, credited: false, ignored: true,
+        amount: 0 });
+      return;
+    }
+    const globalDay = watchAdsDayKey(Number(p.timestamp));
+    if (watchAdsGlobalUsed(p.user_id, globalDay,
+        p.transaction_id) >= WATCH_ADS_DAILY_LIMIT) {
+      wa.globalTransactions[p.transaction_id] = { uid: p.user_id,
+        day: globalDay, state: "rejected", createdAt: now() };
+      saveStore();
+      sendJson(res, { ok: true, credited: false, ignored: true,
+        amount: 0 });
+      return;
+    }
+    if (!oldGlobal) {
+      wa.globalTransactions[p.transaction_id] = { uid: p.user_id,
+        day: globalDay, state: "pending", createdAt: now() };
+      saveStore();
+    }
+    globalReserved = true;
+  }
+  const oldTx = wa.transactions[p.transaction_id];
+  if (oldTx) {
+    if (globalReserved) watchAdsGlobalMarkCredited(p.transaction_id);
+    sendJson(res, { ok: true, credited: false, duplicate: true,
+      amount: 0 });
+    return;
+  }
+  const sess = wa.sessions[p.custom_data];
+  if (!sess) {
+    if (WATCH_ADS_CANONICAL &&
+        req.headers["x-watch-ads-forwarded"] !== "session") {
+      const peer = await forwardWatchAdsSsv(rawQuery, "session");
+      if (peer && peer.status >= 200 && peer.status < 300 && peer.data) {
+        if (peer.data.credited || peer.data.duplicate)
+          watchAdsGlobalMarkCredited(p.transaction_id);
+        else watchAdsGlobalRelease(p.transaction_id);
+        sendJson(res, peer.data); return;
+      }
+      /* Peer band hai: global reservation pending rakho aur 503
+         do, Google retry karega. 200 de diya to reward kho jayega. */
+      sendJsonStatus(res, 503, { ok: false,
+        error: "ad session server unavailable" });
+      return;
+    }
+    if (globalReserved) watchAdsGlobalRelease(p.transaction_id);
+    sendJson(res, { ok: true, credited: false, ignored: true,
+      amount: 0 });
+    return;
+  }
+  if (sess.state === "credited") {
+    if (globalReserved) watchAdsGlobalMarkCredited(p.transaction_id);
+    sendJson(res, { ok: true, credited: false, duplicate: true,
+      amount: 0 });
+    return;
+  }
+  const ts = Number(p.timestamp);
+  if (sess.uid !== p.user_id || sess.state !== "pending" ||
+      sess.expiresAt <= now() || banInfo(sess.uid) ||
+      !playerExists(sess.uid) || ts < sess.createdAt - 5 * 60 * 1000 ||
+      ts > sess.expiresAt + 60 * 60 * 1000) {
+    if (globalReserved) watchAdsGlobalRelease(p.transaction_id);
+    sendJson(res, { ok: true, credited: false, ignored: true,
+      amount: 0 });
+    return;
+  }
+  const counts = watchAdsCounts(sess.uid, sess.day);
+  if (counts.used >= WATCH_ADS_DAILY_LIMIT) {
+    sess.state = "rejected";
+    sess.rejectedAt = now();
+    if (globalReserved) watchAdsGlobalRelease(p.transaction_id);
+    saveStore();
+    sendJson(res, { ok: true, credited: false, ignored: true,
+      amount: 0 });
+    return;
+  }
+  /* Pehle session + transaction band karo, phir balance badhao.
+     Node ek hi thread par hai, isliye Google retry/dobara
+     callback beech me ghus kar dusra credit nahi kar sakta. */
+  sess.state = "credited";
+  sess.creditedAt = now();
+  sess.transactionId = p.transaction_id;
+  sess.adNetwork = String(p.ad_network || "").slice(0, 80);
+  wa.transactions[p.transaction_id] = { uid: sess.uid,
+    sessionId: sess.id, day: sess.day, creditedAt: sess.creditedAt,
+    amount: WATCH_ADS_REWARD_GRANITE };
+  const dayRec = watchAdsDayRecord(sess.uid, sess.day);
+  dayRec.credited++;
+  dayRec.lastCreditedAt = sess.creditedAt;
+  const rec = watchAdsRecord(sess.uid);
+  rec.totalCredited = (Number(rec.totalCredited) || 0) + 1;
+  rec.totalGranite = (Number(rec.totalGranite) || 0) +
+    WATCH_ADS_REWARD_GRANITE;
+  const adj = adjustBalance(sess.uid, "granite",
+    WATCH_ADS_REWARD_GRANITE, null);
+  recordHistoryUid(sess.uid, "watch_ads",
+    "GRANITE +" + WATCH_ADS_REWARD_GRANITE + " (rewarded ad)");
+  saveStore();
+  if (globalReserved) watchAdsGlobalMarkCredited(p.transaction_id);
+  watchAdsPush(sess.uid, adj);
+  adminLog("info", "watch ads credit uid " + sess.uid +
+    " granite +" + WATCH_ADS_REWARD_GRANITE);
+  sendJson(res, { ok: true, credited: true,
+    amount: WATCH_ADS_REWARD_GRANITE });
+}
+
 function itemView(it) {
   return { id: it.id, type: it.type, name: it.name,
     modelUrl: it.modelUrl || "", iconUrl: it.iconUrl || "",
@@ -7924,7 +8626,7 @@ function resetPlayerProgress(uid) {
   v27Store();
   delete store.stats[uid];
   statsOf(uid);
-  store.balances[uid] = { coins: 0, granite: 0, init: true };
+  store.balances[uid] = { coins: 5, granite: 5, init: true };
   store.owned[uid] = {};
   store.passState[uid] = { level: 1, sp: 0, premium: false,
     season_id: passConfig().season_id };
@@ -8706,6 +9408,119 @@ const server = http.createServer((req, res) => {
      PCM) yahan aate hain, Admin token gate ke peeche sun
      sakta hai. Privacy policy me saaf likha hai. 30 din
      baad khud delete, zyada se zyada 200 report. */
+  /* Player report (boss order 2 Jan 2027): match HUD ke
+     REPORT icon se REPORT PLAYER popup — category checkbox
+     (cheating/gameplay/voice/account) select karke SUBMIT.
+     VOICE & CHAT category ho to aakhri ~15 second ki awaaz
+     clip bhi saath aati hai (sirf RAM se, bina report kuch
+     record nahi). Record wahi voiceReports list me jata
+     hai, Admin Player Reports me category + clip dikhta
+     hai. 30 din baad khud delete, zyada se zyada 200. */
+  if (pathname === "/player-report" && req.method === "POST") {
+    let body = "", tooBig = false;
+    req.on("data", (c) => { body += c;
+      if (body.length > 1500000) { tooBig = true; req.destroy(); } });
+    req.on("end", () => {
+      if (tooBig) return;
+      let d = null;
+      try { d = JSON.parse(body || "{}"); } catch (e) {}
+      if (!d || typeof d !== "object") {
+        sendJsonStatus(res, 400, { ok: false, error: "bad json" });
+        return;
+      }
+      const uid = pdClean(d.uid, 80);
+      if (!pdAuthOk(uid, d)) {
+        sendJsonStatus(res, 401, { ok: false,
+          error: "unknown player or bad token" });
+        return;
+      }
+      const ALLOWED = ["auto_aim", "xray_wallhack",
+        "no_recoil_magic_bullet", "speed_fly_hack",
+        "bug_glitch_abuse", "teaming_with_enemy",
+        "team_killing", "griefing_sabotage", "voice_abuse",
+        "hate_speech", "harassment_threats", "spam_scam",
+        "afk_inactive", "inappropriate_name",
+        "rank_boosting", "stream_sniping", "other"];
+      const cats = Array.isArray(d.categories)
+        ? [...new Set(d.categories.map((c) => pdClean(c, 40))
+            .filter((c) => ALLOWED.includes(c)))] : [];
+      if (!cats.length) {
+        sendJsonStatus(res, 400, { ok: false,
+          error: "no category" });
+        return;
+      }
+      /* Audio optional: sirf voice category par aata hai.
+         Aaye to wahi sakht jaanch jo voice-report me hai. */
+      const audio = String(d.audio || "");
+      let seconds = 0;
+      if (audio) {
+        if (audio.length < 1000 || audio.length > 900000 ||
+            !/^[A-Za-z0-9+/=]+$/.test(audio)) {
+          sendJsonStatus(res, 400, { ok: false,
+            error: "bad audio" });
+          return;
+        }
+        seconds = Math.round(
+          Math.floor(audio.length * 3 / 4) / 32000 * 10) / 10;
+        if (seconds < 0.5 || seconds > 20) {
+          sendJsonStatus(res, 400, { ok: false,
+            error: "bad audio length" });
+          return;
+        }
+      }
+      if (!Array.isArray(store.voiceReports))
+        store.voiceReports = [];
+      const t = now(), DAY = 24 * 3600 * 1000;
+      store.voiceReports = store.voiceReports
+        .filter((r) => t - (r.at || 0) < 30 * DAY);
+      const recent = store.voiceReports.filter((r) =>
+        r.reporterUid === uid && t - (r.at || 0) < 3600 * 1000);
+      if (recent.length >= 10) {
+        sendJsonStatus(res, 429, { ok: false,
+          error: "too many reports, try later" });
+        return;
+      }
+      /* Auto report duplicate rok: ek journal ek hi baar
+         (boot par dobara try ho to dusri copy nahi). */
+      const journalId = pdClean(d.journalId, 60);
+      if (journalId) {
+        const dup = store.bugReports.find((r) =>
+          r.journalId === journalId);
+        if (dup) {
+          sendJson(res, { ok: true, id: dup.id,
+            duplicate: true });
+          return;
+        }
+      }
+      const rec = {
+        id: crypto.randomBytes(8).toString("hex"),
+        at: t,
+        reporterUid: uid,
+        reporterName: pdClean(d.reporterName, 40),
+        reportedUid: pdClean(d.reportedUid, 80),
+        reportedName: pdClean(d.reportedName, 40),
+        matchId: pdClean(d.matchId, 16),
+        mode: pdClean(d.mode, 16),
+        reason: cats.join(","),
+        categories: cats,
+        otherText: cats.includes("other")
+          ? pdClean(d.otherText, 200) : "",
+        sampleRate: 16000, seconds, audio,
+        status: "new", reviewedAt: 0,
+      };
+      store.voiceReports.push(rec);
+      if (store.voiceReports.length > 200)
+        store.voiceReports = store.voiceReports.slice(-200);
+      saveStore();
+      adminLog("warn", "player report " + rec.reportedName +
+        " by " + rec.reporterName + " " + cats.join(",") +
+        (seconds ? " " + seconds + "s clip" : ""));
+      sendJson(res, { ok: true, id: rec.id, seconds,
+        categories: cats });
+    });
+    req.on("error", () => {});
+    return;
+  }
   if (pathname === "/voice-report" && req.method === "POST") {
     let body = "", tooBig = false;
     req.on("data", (c) => { body += c;
@@ -8751,6 +9566,18 @@ const server = http.createServer((req, res) => {
         sendJsonStatus(res, 429, { ok: false,
           error: "too many reports, try later" });
         return;
+      }
+      /* Auto report duplicate rok: ek journal ek hi baar
+         (boot par dobara try ho to dusri copy nahi). */
+      const journalId = pdClean(d.journalId, 60);
+      if (journalId) {
+        const dup = store.bugReports.find((r) =>
+          r.journalId === journalId);
+        if (dup) {
+          sendJson(res, { ok: true, id: dup.id,
+            duplicate: true });
+          return;
+        }
       }
       const rec = {
         id: crypto.randomBytes(8).toString("hex"),
@@ -8824,6 +9651,221 @@ const server = http.createServer((req, res) => {
       const id = pdClean(d && d.id, 32);
       const action = pdClean(d && d.action, 20);
       const list = store.voiceReports || [];
+      const idx = list.findIndex((r) => r.id === id);
+      if (idx < 0) {
+        sendJsonStatus(res, 404, { ok: false,
+          error: "report not found" });
+        return;
+      }
+      if (action === "delete") list.splice(idx, 1);
+      else if (action === "reviewed" || action === "dismissed") {
+        list[idx].status = action;
+        list[idx].reviewedAt = now();
+      } else {
+        sendJsonStatus(res, 400, { ok: false,
+          error: "bad action" });
+        return;
+      }
+      saveStore();
+      sendJson(res, { ok: true });
+    });
+    req.on("error", () => {});
+    return;
+  }
+
+  /* Bug report (boss order 2 Jan 2027): player atak jaye /
+     glitch ho to Settings > REPORT BUG se screenshot (JPEG
+     base64), jagah (position), Match ID, mode, version,
+     phone model yahan aata hai, Admin Bug Reports me dikhta
+     hai. Bina dabaye kuch nahi aata. 30 din baad khud
+     delete, zyada se zyada 200 report, 10/player/hour. */
+  if (pathname === "/bug-report" && req.method === "POST") {
+    let body = "", tooBig = false;
+    req.on("data", (c) => { body += c;
+      if (body.length > 2500000) { tooBig = true; req.destroy(); } });
+    req.on("end", () => {
+      if (tooBig) return;
+      let d = null;
+      try { d = JSON.parse(body || "{}"); } catch (e) {}
+      if (!d || typeof d !== "object") {
+        sendJsonStatus(res, 400, { ok: false, error: "bad json" });
+        return;
+      }
+      const uid = pdClean(d.uid, 80);
+      if (!pdAuthOk(uid, d)) {
+        sendJsonStatus(res, 401, { ok: false,
+          error: "unknown player or bad token" });
+        return;
+      }
+      const CATS = ["stuck", "glitch", "lag", "other",
+        "app_closed"];
+      const category = pdClean(d.category, 20);
+      if (!CATS.includes(category)) {
+        sendJsonStatus(res, 400, { ok: false,
+          error: "bad category" });
+        return;
+      }
+      const shot = String(d.screenshot || "");
+      if (shot && (shot.length > 1800000 ||
+          !/^[A-Za-z0-9+/=]+$/.test(shot))) {
+        sendJsonStatus(res, 400, { ok: false,
+          error: "bad screenshot" });
+        return;
+      }
+      if (shot) {
+        const head = Buffer.from(shot.slice(0, 16), "base64");
+        if (head.length < 3 || head[0] !== 0xff ||
+            head[1] !== 0xd8 || head[2] !== 0xff) {
+          sendJsonStatus(res, 400, { ok: false,
+            error: "screenshot not jpeg" });
+          return;
+        }
+      }
+      const pos = Array.isArray(d.pos) && d.pos.length === 3 &&
+        d.pos.every((n) => Number.isFinite(Number(n)))
+        ? d.pos.map((n) => Math.round(Number(n) * 10) / 10)
+        : [];
+      if (!Array.isArray(store.bugReports)) store.bugReports = [];
+      const t = now(), DAY = 24 * 3600 * 1000;
+      store.bugReports = store.bugReports
+        .filter((r) => t - (r.at || 0) < 30 * DAY);
+      const recent = store.bugReports.filter((r) =>
+        r.reporterUid === uid && t - (r.at || 0) < 3600 * 1000);
+      if (recent.length >= 10) {
+        sendJsonStatus(res, 429, { ok: false,
+          error: "too many reports, try later" });
+        return;
+      }
+      /* Us pal banda kya kar raha tha + aakhri 20s ki
+         harkat (boss 2 Jan 2027): exact coordinate har
+         entry me, act/spd/hp/gun. Sab saaf karke, had me. */
+      const bugNum = (v, lo, hi) => {
+        const n = Number(v);
+        return Number.isFinite(n)
+          ? Math.max(lo, Math.min(hi, Math.round(n * 10) / 10))
+          : 0;
+      };
+      const bugPos = (a) => Array.isArray(a) && a.length === 3 &&
+        a.every((n) => Number.isFinite(Number(n)))
+        ? a.map((n) => Math.round(Number(n) * 10) / 10) : [];
+      const st = d.state && typeof d.state === "object"
+        ? d.state : {};
+      const state = {
+        act: pdClean(st.act || d.act, 80),
+        speed: bugNum(st.speed, 0, 200),
+        hp: Math.round(bugNum(st.hp, 0, 1000)),
+        gun: pdClean(st.gun, 40),
+        heading: Math.round(bugNum(st.heading, -360, 360)),
+        matchSec: Math.round(bugNum(st.matchSec, 0, 100000)),
+        zoneRadius: Math.round(bugNum(st.zoneRadius, -1, 100000)),
+        alive: Math.round(bugNum(st.alive, 0, 1000)),
+        kills: Math.round(bugNum(st.kills, 0, 1000)),
+      };
+      const history = (Array.isArray(d.history)
+        ? d.history.slice(-80) : [])
+        .filter((e) => e && typeof e === "object")
+        .map((e) => ({
+          t: bugNum(e.t, 0, 100000),
+          pos: bugPos(e.pos),
+          act: pdClean(e.act, 80),
+          spd: bugNum(e.spd, 0, 200),
+          hp: Math.round(bugNum(e.hp, 0, 1000)),
+          gun: pdClean(e.gun, 40),
+          ev: e.ev ? 1 : 0,
+        }));
+      /* Auto report duplicate rok: ek journal ek hi baar
+         (boot par dobara try ho to dusri copy nahi). */
+      const journalId = pdClean(d.journalId, 60);
+      if (journalId) {
+        const dup = store.bugReports.find((r) =>
+          r.journalId === journalId);
+        if (dup) {
+          sendJson(res, { ok: true, id: dup.id,
+            duplicate: true });
+          return;
+        }
+      }
+      const rec = {
+        id: crypto.randomBytes(8).toString("hex"),
+        at: t,
+        reporterUid: uid,
+        reporterName: pdClean(d.reporterName, 40),
+        category,
+        text: pdClean(d.text, 300),
+        matchId: pdClean(d.matchId, 16),
+        mode: pdClean(d.mode, 16),
+        arena: pdClean(d.arena, 24),
+        pos,
+        act: pdClean(d.act, 80) || state.act,
+        state,
+        history,
+        scene: pdClean(d.scene, 80),
+        version: pdClean(d.version, 16),
+        device: pdClean(d.device, 60),
+        screenshot: shot,
+        auto: d.auto === true,
+        closeKind: ["app_closed", "crash"].includes(
+          pdClean(d.closeKind, 20))
+          ? pdClean(d.closeKind, 20) : "",
+        closedUnix: Math.round(bugNum(d.closedUnix, 0,
+          4102444800)),
+        reopenedUnix: Math.round(bugNum(d.reopenedUnix, 0,
+          4102444800)),
+        journalId,
+        status: "new", reviewedAt: 0,
+      };
+      store.bugReports.push(rec);
+      if (store.bugReports.length > 200)
+        store.bugReports = store.bugReports.slice(-200);
+      saveStore();
+      adminLog("warn", "bug report " + category + " by " +
+        rec.reporterName + " " + rec.matchId +
+        (pos.length ? " at " + pos.join(",") : ""));
+      sendJson(res, { ok: true, id: rec.id });
+    });
+    req.on("error", () => {});
+    return;
+  }
+  if (pathname === "/admin/bug-reports") {
+    if (!adminReadGate(req, res)) return;
+    const list = (store.bugReports || []).slice().reverse()
+      .slice(0, 100).map((r) => {
+        const { screenshot, ...meta } = r;
+        meta.hasScreenshot = !!screenshot;
+        return meta;
+      });
+    sendJson(res, { ok: true, version: VERSION,
+      serverTime: now(), count: list.length, reports: list });
+    return;
+  }
+  if (pathname === "/admin/bug-report-image") {
+    if (!adminReadGate(req, res)) return;
+    const id = pdClean(query.get("id") || "", 32);
+    const rec = (store.bugReports || []).find((r) => r.id === id);
+    if (!rec || !rec.screenshot) {
+      sendJsonStatus(res, 404, { ok: false,
+        error: "screenshot not found" });
+      return;
+    }
+    const jpg = Buffer.from(rec.screenshot, "base64");
+    res.writeHead(200, { "Content-Type": "image/jpeg",
+      "Content-Length": jpg.length,
+      "Cache-Control": "no-store" });
+    res.end(jpg);
+    return;
+  }
+  if (pathname === "/admin/bug-report-action" &&
+      req.method === "POST") {
+    if (!adminGate(req, res)) return;
+    let body = "";
+    req.on("data", (c) => { body += c;
+      if (body.length > 65536) req.destroy(); });
+    req.on("end", () => {
+      let d = null;
+      try { d = JSON.parse(body || "{}"); } catch (e) {}
+      const id = pdClean(d && d.id, 32);
+      const action = pdClean(d && d.action, 20);
+      const list = store.bugReports || [];
       const idx = list.findIndex((r) => r.id === id);
       if (idx < 0) {
         sendJsonStatus(res, 404, { ok: false,
@@ -8993,6 +10035,251 @@ const server = http.createServer((req, res) => {
     const items = catalogWithEmotes().map(itemView);
     sendJson(res, { ok: true, version: VERSION, serverTime: now(),
       count: items.length, items });
+    return;
+  }
+
+  if (pathname === "/watch-ads/status" && req.method === "POST") {
+    readJsonBody(req, res, 4096, (d) => {
+      const uid = pdClean(d.uid, 80);
+      if (!pdAuthOk(uid, d) || !playerExists(uid)) {
+        sendJsonStatus(res, 401, { ok: false,
+          error: "unknown player or bad token" });
+        return;
+      }
+      if (banInfo(uid)) {
+        sendJsonStatus(res, 403, { ok: false,
+          error: "account banned" });
+        return;
+      }
+      watchAdsCleanup();
+      sendJson(res, Object.assign({ ok: true, version: VERSION,
+        serverTime: now() }, watchAdsView(uid)));
+    });
+    return;
+  }
+  if (pathname === "/watch-ads/start" && req.method === "POST") {
+    readJsonBody(req, res, 4096, (d) => {
+      const uid = pdClean(d.uid, 80);
+      if (!watchAdsRateOk(req, uid)) {
+        sendJsonStatus(res, 429, { ok: false,
+          error: "too many tries — wait a minute" });
+        return;
+      }
+      if (!pdAuthOk(uid, d) || !playerExists(uid)) {
+        sendJsonStatus(res, 401, { ok: false,
+          error: "unknown player or bad token" });
+        return;
+      }
+      if (banInfo(uid)) {
+        sendJsonStatus(res, 403, { ok: false,
+          error: "account banned" });
+        return;
+      }
+      watchAdsCleanup();
+      const wa = watchAdsStore(), t = now();
+      /* Purana adha session band: ek player ka ek hi chalu
+         session rahega, isliye 5 slot ek saath reserve karke
+         ya purana nonce dobara chala kar nakli nahi hoga. */
+      for (const sess of Object.values(wa.sessions)) {
+        if (sess && sess.uid === uid && sess.state === "pending") {
+          sess.state = "cancelled"; sess.cancelledAt = t;
+        }
+      }
+      const day = watchAdsDayKey(t);
+      const counts = watchAdsCounts(uid, day);
+      if (counts.used >= WATCH_ADS_DAILY_LIMIT) {
+        saveStore();
+        sendJsonStatus(res, 409, Object.assign({ ok: false,
+          error: "daily ad limit reached" }, watchAdsView(uid)));
+        return;
+      }
+      let id = "";
+      do { id = crypto.randomBytes(32).toString("hex"); }
+      while (wa.sessions[id]);
+      const sess = { id, uid, day, state: "pending", createdAt: t,
+        expiresAt: t + WATCH_ADS_SESSION_MS };
+      wa.sessions[id] = sess;
+      saveStore();
+      sendJson(res, Object.assign({ ok: true, version: VERSION,
+        serverTime: t, sessionId: id, nonce: id, userId: uid,
+        adUnitId: ADMOB_REWARDED_AD_UNIT_ID,
+        expiresAt: sess.expiresAt }, watchAdsView(uid)));
+    });
+    return;
+  }
+  if (pathname === "/watch-ads/session" && req.method === "POST") {
+    readJsonBody(req, res, 4096, (d) => {
+      const uid = pdClean(d.uid, 80);
+      if (!pdAuthOk(uid, d) || !playerExists(uid)) {
+        sendJsonStatus(res, 401, { ok: false,
+          error: "unknown player or bad token" });
+        return;
+      }
+      watchAdsCleanup();
+      const sess = watchAdsStore().sessions[String(d.sessionId || "")];
+      if (!sess || sess.uid !== uid) {
+        sendJsonStatus(res, 404, { ok: false,
+          error: "ad session not found" });
+        return;
+      }
+      sendJson(res, Object.assign({ ok: true, version: VERSION,
+        serverTime: now() }, watchAdsView(uid),
+        watchAdsSessionView(sess)));
+    });
+    return;
+  }
+  if (pathname === "/watch-ads/cancel" && req.method === "POST") {
+    readJsonBody(req, res, 4096, (d) => {
+      const uid = pdClean(d.uid, 80);
+      if (!pdAuthOk(uid, d) || !playerExists(uid)) {
+        sendJsonStatus(res, 401, { ok: false,
+          error: "unknown player or bad token" });
+        return;
+      }
+      const sess = watchAdsStore().sessions[String(d.sessionId || "")];
+      if (sess && sess.uid === uid && sess.state === "pending") {
+        sess.state = "cancelled"; sess.cancelledAt = now();
+        saveStore();
+      }
+      sendJson(res, Object.assign({ ok: true, version: VERSION,
+        serverTime: now() }, watchAdsView(uid),
+        sess && sess.uid === uid ? watchAdsSessionView(sess) : {}));
+    });
+    return;
+  }
+  if (pathname === "/admob/ssv" && req.method === "GET") {
+    const rawQuery = String(req.url || "").split("?").slice(1).join("?");
+    handleWatchAdsSsv(req, res, rawQuery).catch((e) => {
+      noteFailure("error", "watch ads ssv failed: " +
+        String(e && e.message || e));
+      if (!res.headersSent)
+        sendJsonStatus(res, 503, { ok: false, error: "ssv failed" });
+    });
+    return;
+  }
+  if (pathname === "/referral" && req.method === "POST") {
+    /* Apna code + stats. Code pehli baar yahi banta hai,
+       server par save rehta hai — phone badle to bhi wahi. */
+    readJsonBody(req, res, 4096, (d) => {
+      const uid = pdClean(d.uid, 80);
+      if (!pdAuthOk(uid, d) || !playerExists(uid)) {
+        sendJsonStatus(res, 401, { ok: false,
+          error: "unknown player or bad token" });
+        return;
+      }
+      if (banInfo(uid)) {
+        sendJsonStatus(res, 403, { ok: false,
+          error: "account banned" });
+        return;
+      }
+      sendJson(res, Object.assign({ ok: true, version: VERSION,
+        serverTime: now() }, referralView(uid)));
+    });
+    return;
+  }
+  if (pathname === "/referral/claim" && req.method === "POST") {
+    if (!referralRateOk(req)) {
+      sendJsonStatus(res, 429, { ok: false,
+        error: "too many tries — wait a minute" });
+      return;
+    }
+    readJsonBody(req, res, 4096, (d) => {
+      const uid = pdClean(d.uid, 80);
+      if (!pdAuthOk(uid, d) || !playerExists(uid)) {
+        sendJsonStatus(res, 401, { ok: false,
+          error: "unknown player or bad token" });
+        return;
+      }
+      if (banInfo(uid)) {
+        sendJsonStatus(res, 403, { ok: false,
+          error: "account banned" });
+        return;
+      }
+      const cfg = referralCfg();
+      if (!cfg.enabled || !gcFeature("referral")) {
+        sendJsonStatus(res, 503, { ok: false,
+          error: "referral is off right now" });
+        return;
+      }
+      const code = normReferralCode(d.code);
+      if (!code) {
+        sendJsonStatus(res, 400, { ok: false,
+          error: "invalid code" });
+        return;
+      }
+      const inviterUid = referralStore().codes[code];
+      if (!inviterUid || !playerExists(inviterUid)) {
+        sendJsonStatus(res, 404, { ok: false,
+          error: "invalid code" });
+        return;
+      }
+      if (inviterUid === uid) {
+        sendJsonStatus(res, 400, { ok: false,
+          error: "this is your own code" });
+        return;
+      }
+      if (banInfo(inviterUid)) {
+        sendJsonStatus(res, 403, { ok: false,
+          error: "invalid code" });
+        return;
+      }
+      const mine = referralOf(uid);
+      if (mine.referredBy) {
+        sendJsonStatus(res, 409, { ok: false,
+          error: "already claimed" });
+        return;
+      }
+      if (referralSameDevice(uid, inviterUid)) {
+        sendJsonStatus(res, 403, { ok: false,
+          error: "same device" });
+        return;
+      }
+      const theirs = referralOf(inviterUid);
+      mine.referredBy = inviterUid;
+      mine.claimedAt = now();
+      let inviterPaid = 0;
+      if (theirs.friends.length < REFERRAL_MAX_REWARDED_FRIENDS) {
+        theirs.friends.push(uid);
+        inviterPaid = cfg.inviter;
+        theirs.earned = (theirs.earned || 0) + inviterPaid;
+      }
+      const adjMine = adjustBalance(uid, "coins", cfg.invitee, null);
+      const adjTheirs = inviterPaid > 0
+        ? adjustBalance(inviterUid, "coins", inviterPaid, null)
+        : null;
+      recordHistoryUid(uid, "referral",
+        "coins +" + cfg.invitee + " (friend code)");
+      if (adjTheirs) recordHistoryUid(inviterUid, "referral",
+        "coins +" + inviterPaid + " (friend joined)");
+      saveStore();
+      referralPush(uid, adjMine);
+      if (adjTheirs) referralPush(inviterUid, adjTheirs);
+      adminLog("info", "referral claim uid " + uid +
+        " inviter " + inviterUid + " coins +" + cfg.invitee +
+        "/+" + inviterPaid);
+      sendJson(res, Object.assign({ ok: true, version: VERSION,
+        serverTime: now(), amount: cfg.invitee,
+        inviter_amount: inviterPaid,
+        balances: adjMine.balances,
+        coins: adjMine.balances.coins }, referralView(uid)));
+    });
+    return;
+  }
+  if (pathname === "/admin/referrals" && req.method === "GET") {
+    if (!adminGate(req, res)) return;
+    const rs = referralStore();
+    const rows = Object.keys(rs.byUid).map((uid) => {
+      const r = rs.byUid[uid] || {};
+      return { uid, gaming_uid: gamingUidOf(uid),
+        name: (store.players[uid] || {}).name || "",
+        code: r.code || "", friends: (r.friends || []).length,
+        earned: r.earned || 0, referredBy: r.referredBy || null,
+        claimedAt: r.claimedAt || null };
+    }).sort((a, b) => b.friends - a.friends).slice(0, 500);
+    sendJson(res, { ok: true, version: VERSION, serverTime: now(),
+      count: rows.length,
+      totalClaims: rows.filter((r) => r.referredBy).length,
+      referrals: rows });
     return;
   }
   if (pathname === "/redeem" && req.method === "POST") {
@@ -10102,6 +11389,18 @@ const server = http.createServer((req, res) => {
       }
       const str = (v, n) => String(v == null ? "" : v).slice(0, n);
       const num = (v) => Number.isFinite(Number(v)) ? Number(v) : -1;
+      /* Auto report duplicate rok: ek journal ek hi baar
+         (boot par dobara try ho to dusri copy nahi). */
+      const journalId = pdClean(d.journalId, 60);
+      if (journalId) {
+        const dup = store.bugReports.find((r) =>
+          r.journalId === journalId);
+        if (dup) {
+          sendJson(res, { ok: true, id: dup.id,
+            duplicate: true });
+          return;
+        }
+      }
       const rec = {
         id: crypto.randomBytes(8).toString("hex"),
         receivedAt: now(),
