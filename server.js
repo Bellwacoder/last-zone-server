@@ -77,7 +77,7 @@ const DATA_FILE = process.env.DATA_FILE ||
     : path.join(__dirname, "data-" + ROLE + ".json"));
 const MAX_ROOM = 4; /* one squad */
 const GRACE_MS = 120000; /* reconnect window mid-match (network drop) */
-const VERSION = "2.30.0";
+const VERSION = "2.31.0";
 /* Knockdown bleed-out (owner 30 Dec 2026): PUBG Mobile rate —
    1st knock 120s, 2nd 77s, 3rd 50s, 4th 35s, 5th+ 21s.
    Client knock_bleed.gd me wahi table hai; bleed = bacha samay
@@ -94,7 +94,7 @@ function startKnock(e) {
   e.bleed = knockBleedSeconds(e.knockCount);
 }
 const CAPS = ["auth", "cloud", "authdmg", "party", "voice", "google", "reset", "admin", "messages", "worldchat", "redeem", "catalog", "control", "events", "bans", "mailbox", "matchmaking70", "store", "missions", "pass", "leaderboard", "spectate", "avatar", "fcm", "servermode", "passconfig", "gameconfig", "suspend", "gaminguid", "matchmakingpool", "billboard", "adminstats", "lobbymusic", "mailinbox", "frienddm", "giftcoins", "matchhistory", "equippedsync", "tdm4v4", "rankedflag", "anticheat", "zoneauth", "communitychat", "contentupdate", "matchsim",
-  "earlyleaver", "merit", "rejoinpopup", "fcmpush", "sociallinks", "rejoinleaderboard", "ranksystem", "rankrewards", "offlinepush", "teammateinspect", "newmaplaunch", "match70", "modecounts", "weaponswap", "zonefix", "hudcloud", "relayfix", "hudlastupload", "matchid", "crashreport", "historymatchid", "stacktrace", "websiteanalytics"];
+  "earlyleaver", "merit", "rejoinpopup", "fcmpush", "sociallinks", "rejoinleaderboard", "ranksystem", "rankrewards", "offlinepush", "teammateinspect", "newmaplaunch", "match70", "modecounts", "weaponswap", "zonefix", "hudcloud", "relayfix", "hudlastupload", "matchid", "crashreport", "historymatchid", "stacktrace", "websiteanalytics","websiteanalytics2"];
 const MODES = ["classic", "quick", "longshot", "tdm"];
 const MAPS = ["last", "desert", "snow", "small", "volcano"];
 const SESSION_MS = 180 * 24 * 3600 * 1000;
@@ -8131,7 +8131,16 @@ function siteUaInfo(ua) {
     : /Windows/.test(ua) ? "Windows"
     : /Mac OS/.test(ua) ? "macOS"
     : /Linux/.test(ua) ? "Linux" : "Other";
-  return { bot, device, browser, os };
+  let model = "";
+  const mm = ua.match(/Android[^;)]*;\s*([^;)]+?)(?:\s+Build\/|\))/i);
+  if (mm) model = mm[1].trim();
+  else if (/iPhone/.test(ua)) model = "iPhone";
+  else if (/iPad/.test(ua)) model = "iPad";
+  return { bot, device, browser, os, model };
+}
+function siteNum(v, lo, hi) {
+  const n = Number(v); if (!isFinite(n)) return 0;
+  return Math.max(lo, Math.min(hi, n));
 }
 function siteRecordVisit(req, d) {
   const ua = siteUaInfo(req.headers["user-agent"]);
@@ -8167,7 +8176,35 @@ function siteRecordVisit(req, d) {
         ? "header" : "timezone",
       refHost: siteClean(refHost, 80) || "Direct",
       screenW: Math.max(0, Math.min(10000,
-        parseInt(d.sw, 10) || 0)) };
+        parseInt(d.sw, 10) || 0)),
+      /* 2 Jan 2027 dusra batch: sab advance details.
+         IP ka sirf hash, poora IP kabhi save nahi. */
+      ipH: sha256("site-ip:" + String(
+        req.headers["x-forwarded-for"] ||
+        req.socket.remoteAddress || "")).slice(0, 16),
+      model: siteClean(d.model, 60) || siteClean(ua.model, 60)
+        || "Unknown",
+      screenH: Math.max(0, Math.min(10000,
+        parseInt(d.sh, 10) || 0)),
+      dpr: siteNum(d.dpr, 0, 10),
+      returning: !!d.returning ||
+        store.siteVisits.some((x) => x && x.vid === vidH),
+      visitNo: Math.max(1, Math.min(100000,
+        parseInt(d.visitNo, 10) || 1)),
+      firstRef: siteClean(d.firstRef, 80) || "Direct",
+      theme: d.theme === "dark" ? "Dark"
+        : d.theme === "light" ? "Light" : "Unknown",
+      netType: siteClean(d.netType, 20) || "Unknown",
+      netDown: siteNum(d.netDown, 0, 10000),
+      netRtt: siteNum(d.netRtt, 0, 100000),
+      battery: (d.battery == null ? -1
+        : siteNum(d.battery, 0, 100)),
+      charging: !!d.charging,
+      scrollPct: 0, clicks: {}, downloadClicks: 0,
+      linkClicks: 0, sections: [], timerSeen: false,
+      timerSec: 0, copyCount: 0, copyLen: 0, copyText: "",
+      tabAway: 0, tabAwaySec: 0, maxZoom: 1,
+      broken: "", heat: {} };
     store.siteVisits.push(v);
     /* 90 din se purana + 5000 se zyada session hatao */
     const cut = t - 90 * 24 * 3600 * 1000;
@@ -8183,6 +8220,55 @@ function siteRecordVisit(req, d) {
     if (!v.pages.includes(page) && v.pages.length < 20)
       v.pages.push(page);
   }
+  /* advance details har ping me cumulative aati hain */
+  const sec = siteClean(d.section, 60);
+  if (sec) { if (!Array.isArray(v.sections)) v.sections = [];
+    if (!v.sections.includes(sec) && v.sections.length < 30)
+      v.sections.push(sec); }
+  v.scrollPct = Math.max(v.scrollPct || 0,
+    siteNum(d.scrollPct, 0, 100));
+  if (d.clicks && typeof d.clicks === "object") {
+    if (!v.clicks || typeof v.clicks !== "object") v.clicks = {};
+    Object.entries(d.clicks).slice(0, 40).forEach(([k, val]) => {
+      const key = siteClean(k, 80);
+      if (key) v.clicks[key] = Math.max(v.clicks[key] || 0,
+        Math.min(10000, parseInt(val, 10) || 0));
+    });
+  }
+  v.downloadClicks = Math.max(v.downloadClicks || 0,
+    Math.min(10000, parseInt(d.downloadClicks, 10) || 0));
+  v.linkClicks = Math.max(v.linkClicks || 0,
+    Math.min(10000, parseInt(d.linkClicks, 10) || 0));
+  if (d.timerSeen) v.timerSeen = true;
+  v.timerSec = Math.max(v.timerSec || 0,
+    siteNum(d.timerSec, 0, 86400));
+  v.copyCount = Math.max(v.copyCount || 0,
+    Math.min(10000, parseInt(d.copyCount, 10) || 0));
+  v.copyLen = Math.max(v.copyLen || 0,
+    Math.min(1000000, parseInt(d.copyLen, 10) || 0));
+  if (d.copyText) v.copyText = siteClean(d.copyText, 80)
+    .replace(/[\w.+-]+@[\w-]+\.[\w.]+/g, "[email]")
+    .replace(/\b\d[\d -]{7,}\d\b/g, "[number]");
+  v.tabAway = Math.max(v.tabAway || 0,
+    Math.min(10000, parseInt(d.tabAway, 10) || 0));
+  v.tabAwaySec = Math.max(v.tabAwaySec || 0,
+    siteNum(d.tabAwaySec, 0, 86400));
+  v.maxZoom = Math.max(v.maxZoom || 1, siteNum(d.maxZoom, 0, 20));
+  if (d.broken) v.broken = siteClean(d.broken, 160);
+  if (d.heat && typeof d.heat === "object") {
+    if (!v.heat || typeof v.heat !== "object") v.heat = {};
+    Object.entries(d.heat).slice(0, 100).forEach(([k, val]) => {
+      if (/^\d{1,2},\d{1,2}$/.test(k))
+        v.heat[k] = Math.max(v.heat[k] || 0,
+          Math.min(10000, parseInt(val, 10) || 0));
+    });
+  }
+  if (d.model && (!v.model || v.model === "Unknown"))
+    v.model = siteClean(d.model, 60);
+  if (d.battery != null) v.battery = siteNum(d.battery, 0, 100);
+  if (d.netType) v.netType = siteClean(d.netType, 20);
+  if (d.theme === "dark" || d.theme === "light")
+    v.theme = d.theme === "dark" ? "Dark" : "Light";
   saveStore();
   return { ok: true };
 }
@@ -8197,6 +8283,8 @@ function siteAnalyticsSummary() {
     const uniq = new Set(rows.map((r) => r.vid));
     const dur = rows.reduce((a, r) => a + (r.durationSec || 0), 0);
     return { visits: rows.length, uniqueVisitors: uniq.size,
+      uniqueIps: new Set(rows.map((r) => r.ipH)
+        .filter(Boolean)).size,
       pageViews: rows.reduce((a, r) => a + (r.pageViews || 0), 0),
       avgDurationSec: rows.length
         ? Math.round(dur / rows.length) : 0,
@@ -8238,7 +8326,88 @@ function siteAnalyticsSummary() {
       pageViews: r.pageViews || 0, pages: r.pages || [],
       device: r.device, browser: r.browser, os: r.os,
       lang: r.lang, country: r.country, city: r.city,
-      countrySource: r.countrySource, refHost: r.refHost })),
+      countrySource: r.countrySource, refHost: r.refHost,
+      model: r.model || "Unknown",
+      returning: !!r.returning, visitNo: r.visitNo || 1,
+      scrollPct: r.scrollPct || 0,
+      downloadClicks: r.downloadClicks || 0,
+      linkClicks: r.linkClicks || 0,
+      sections: r.sections || [],
+      screen: r.screenW ? r.screenW + "x" + (r.screenH || 0) : "",
+      netType: r.netType || "Unknown",
+      battery: (r.battery == null ? -1 : r.battery),
+      theme: r.theme || "Unknown" })),
+    engagement: (() => {
+      const n = last30.length || 1;
+      const sum = (f) => last30.reduce((a, r) => a + f(r), 0);
+      const bounce = last30.filter((r) =>
+        (r.durationSec || 0) < 10 &&
+        (r.pageViews || 0) <= 1).length;
+      return {
+        bounceVisits: bounce,
+        bouncePct: Math.round(100 * bounce / n),
+        returningVisits: last30.filter((r) => r.returning).length,
+        newVisits: last30.filter((r) => !r.returning).length,
+        downloadClicks: sum((r) => r.downloadClicks || 0),
+        linkClicks: sum((r) => r.linkClicks || 0),
+        avgScrollPct: Math.round(
+          sum((r) => r.scrollPct || 0) / n),
+        timerSeenVisits: last30.filter((r) => r.timerSeen).length,
+        avgTimerSec: Math.round(
+          sum((r) => r.timerSec || 0) / n),
+        copyCount: sum((r) => r.copyCount || 0),
+        tabAwayCount: sum((r) => r.tabAway || 0),
+        avgTabAwaySec: Math.round(
+          sum((r) => r.tabAwaySec || 0) / n),
+        zoomedVisits: last30.filter((r) =>
+          (r.maxZoom || 1) > 1.05).length,
+        brokenVisits: last30.filter((r) => r.broken).length,
+        uniqueIps: new Set(last30.map((r) => r.ipH)
+          .filter(Boolean)).size };
+    })(),
+    hourly: Array.from({ length: 24 }, (_, h) => ({
+      hour: h,
+      visits: last30.filter((r) =>
+        new Date(r.firstAt + 5.5 * 3600 * 1000)
+          .getUTCHours() === h).length })),
+    topSections: (() => { const m = {};
+      last30.forEach((r) => (r.sections || [])
+        .forEach((x) => { m[x] = (m[x] || 0) + 1; }));
+      return Object.entries(m).map(([name, count]) =>
+        ({ name, count })).sort((a, b) => b.count - a.count)
+        .slice(0, 10); })(),
+    topClicks: (() => { const m = {};
+      last30.forEach((r) => Object.entries(r.clicks || {})
+        .forEach(([k, val]) => { m[k] = (m[k] || 0) + val; }));
+      return Object.entries(m).map(([name, count]) =>
+        ({ name, count })).sort((a, b) => b.count - a.count)
+        .slice(0, 15); })(),
+    topModels: top((r) => r.model, last30),
+    screens: top((r) => r.screenW
+      ? r.screenW + "x" + (r.screenH || 0) : "Unknown", last30),
+    netTypes: top((r) => r.netType, last30),
+    themes: top((r) => r.theme, last30),
+    firstSources: top((r) => r.firstRef, last30),
+    battery: (() => { const rows = last30.filter((r) =>
+        r.battery != null && r.battery >= 0);
+      return { known: rows.length,
+        avgPct: rows.length ? Math.round(rows.reduce(
+          (a, r) => a + r.battery, 0) / rows.length) : 0,
+        charging: rows.filter((r) => r.charging).length }; })(),
+    brokenLinks: top((r) => r.broken || "", 
+      last30.filter((r) => r.broken)),
+    copies: last30.filter((r) => r.copyCount > 0)
+      .slice(-20).reverse().map((r) => ({
+        count: r.copyCount, len: r.copyLen || 0,
+        text: r.copyText || "" })),
+    heatmap: (() => { const g = Array.from({ length: 10 },
+        () => Array(10).fill(0));
+      last30.forEach((r) => Object.entries(r.heat || {})
+        .forEach(([k, val]) => { const [x, y] =
+          k.split(",").map(Number);
+          if (x >= 0 && x < 10 && y >= 0 && y < 10)
+            g[y][x] += val; }));
+      return g; })(),
     note: "Country/city from proxy header when available, " +
       "otherwise estimated from the visitor time zone. " +
       "No name, email or IP is stored." };
@@ -8278,7 +8447,7 @@ const server = http.createServer((req, res) => {
     if (siteRate.size > 5000) siteRate.clear();
     let body = "", tooBig = false;
     req.on("data", (c) => { body += c;
-      if (body.length > 4096) { tooBig = true; req.destroy(); } });
+      if (body.length > 16384) { tooBig = true; req.destroy(); } });
     req.on("end", () => {
       if (tooBig) return;
       let d = null;
