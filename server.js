@@ -77,7 +77,7 @@ const DATA_FILE = process.env.DATA_FILE ||
     : path.join(__dirname, "data-" + ROLE + ".json"));
 const MAX_ROOM = 4; /* one squad */
 const GRACE_MS = 120000; /* reconnect window mid-match (network drop) */
-const VERSION = "2.28.0";
+const VERSION = "2.30.0";
 /* Knockdown bleed-out (owner 30 Dec 2026): PUBG Mobile rate —
    1st knock 120s, 2nd 77s, 3rd 50s, 4th 35s, 5th+ 21s.
    Client knock_bleed.gd me wahi table hai; bleed = bacha samay
@@ -94,7 +94,7 @@ function startKnock(e) {
   e.bleed = knockBleedSeconds(e.knockCount);
 }
 const CAPS = ["auth", "cloud", "authdmg", "party", "voice", "google", "reset", "admin", "messages", "worldchat", "redeem", "catalog", "control", "events", "bans", "mailbox", "matchmaking70", "store", "missions", "pass", "leaderboard", "spectate", "avatar", "fcm", "servermode", "passconfig", "gameconfig", "suspend", "gaminguid", "matchmakingpool", "billboard", "adminstats", "lobbymusic", "mailinbox", "frienddm", "giftcoins", "matchhistory", "equippedsync", "tdm4v4", "rankedflag", "anticheat", "zoneauth", "communitychat", "contentupdate", "matchsim",
-  "earlyleaver", "merit", "rejoinpopup", "fcmpush", "sociallinks", "rejoinleaderboard", "ranksystem", "rankrewards", "offlinepush", "teammateinspect", "newmaplaunch", "match70", "modecounts", "weaponswap", "zonefix", "hudcloud", "relayfix", "hudlastupload", "matchid", "crashreport", "historymatchid", "stacktrace"];
+  "earlyleaver", "merit", "rejoinpopup", "fcmpush", "sociallinks", "rejoinleaderboard", "ranksystem", "rankrewards", "offlinepush", "teammateinspect", "newmaplaunch", "match70", "modecounts", "weaponswap", "zonefix", "hudcloud", "relayfix", "hudlastupload", "matchid", "crashreport", "historymatchid", "stacktrace", "websiteanalytics"];
 const MODES = ["classic", "quick", "longshot", "tdm"];
 const MAPS = ["last", "desert", "snow", "small", "volcano"];
 const SESSION_MS = 180 * 24 * 3600 * 1000;
@@ -156,7 +156,8 @@ let store = { players: {}, friends: {}, requests: {}, aliases: {},
   accounts: {}, uidAccount: {}, names: {}, adminMessages: [],
   worldChat: [], communityChat: [], redeemCodes: [], catalogItems: [],
   bans: {}, mutes: {}, gameControl: null, events: [],
-  playerMailbox: {}, audit: [], matchHistory: {}, crashReports: [] };
+  playerMailbox: {}, audit: [], matchHistory: {}, crashReports: [],
+  siteVisits: [] };
 try {
   const raw = JSON.parse(fs.readFileSync(DATA_FILE, "utf8"));
   if (raw && typeof raw === "object") store = Object.assign(store, raw);
@@ -169,6 +170,7 @@ try {
   if (!Array.isArray(store.events)) store.events = [];
   if (!Array.isArray(store.audit)) store.audit = [];
   if (!Array.isArray(store.crashReports)) store.crashReports = [];
+  if (!Array.isArray(store.siteVisits)) store.siteVisits = [];
   ["bans", "mutes", "playerMailbox", "matchHistory"].forEach((k) => {
     if (!store[k] || typeof store[k] !== "object" || Array.isArray(store[k]))
       store[k] = {};
@@ -3013,7 +3015,8 @@ const BUILTIN_PASS_ITEMS = {
   emote_clap: { name: "CLAP", section: "character_emotes" },
   emote_dance: { name: "DANCE", section: "character_emotes" },
   emote_salute: { name: "SALUTE", section: "character_emotes" },
-  emote_wave: { name: "WAVE", section: "character_emotes" }
+  emote_wave: { name: "WAVE", section: "character_emotes" },
+  character_hero: { name: "HERO", section: "characters" }
 };
 /* Admin S PASS editor item picker (MainActivity.kt spItems, 70 ids):
    pass rewards + vehicles + loot_table.gd weapons (28) / scopes (7)
@@ -3104,12 +3107,27 @@ function emoteStoreItems() {
   return [...EMOTE_GESTURES.map((c) => mk(c, gp)),
     ...EMOTE_DANCES.map((c) => mk(c, dp))];
 }
+/* HERO dusra character Store CHARACTERS section me (boss
+   2 Jan 2027): 999 GRANITE default, Admin game-config
+   characterStore.hero_granite se edit. Kharidne par owned
+   section characters, game me equip hota hai. Levan default
+   free hai, server catalog me nahi. */
+function characterStoreItems() {
+  const cfg = (gameConfig() || {}).characterStore || {};
+  const price = Number.isFinite(cfg.hero_granite)
+    ? cfg.hero_granite : 999;
+  return [{ id: "character_hero", type: "character",
+    name: "HERO", section: "characters", currency: "sCoins",
+    price, rarity: "", iconUrl: "", modelUrl: "",
+    active: true }];
+}
 function catalogWithEmotes() {
   const admin = (Array.isArray(store.catalogItems)
     ? store.catalogItems : []).filter((it) => it && it.active !== false);
   const have = new Set(admin.map((it) => String(it.id)));
   return [...admin,
-    ...emoteStoreItems().filter((it) => !have.has(it.id))];
+    ...emoteStoreItems().filter((it) => !have.has(it.id)),
+    ...characterStoreItems().filter((it) => !have.has(it.id))];
 }
 function knownPassItems() {
   const out = {};
@@ -8067,6 +8085,165 @@ const pendingAuth = new Map();
 function validAuthState(st){return typeof st==="string"&&/^[A-Za-z0-9_-]{16,64}$/.test(st);}
 function prunePendingAuth(){const t=now();for(const [k,v] of pendingAuth)if(!v||v.exp<=t)pendingAuth.delete(k);}
 
+
+/* ---------- website analytics (boss order 2 Jan 2027) ----------
+   Official website (grenyte-clifffall.cloud.run) par chhota
+   snippet POST /site-visit bhejta hai: page khula, har 15s
+   ping, page band. Yahan sirf ginati banti hai — kitne log,
+   kitni der, page, phone/computer, browser, bhasha, time-zone
+   se andaaz desh/sheher (proxy header mile to wahi pakka).
+   Privacy: naam/email/IP save NAHI hota. Visitor/session id
+   browser me bane random number hain, server unka hash hi
+   rakhta hai. Admin app GET /admin/site-analytics (token
+   gate) se summary padhta hai. */
+const SITE_TZ_COUNTRY = {
+  "Asia/Kolkata": "India", "Asia/Calcutta": "India",
+  "Asia/Karachi": "Pakistan", "Asia/Dhaka": "Bangladesh",
+  "Asia/Kathmandu": "Nepal", "Asia/Colombo": "Sri Lanka",
+  "Asia/Dubai": "UAE", "Asia/Riyadh": "Saudi Arabia",
+  "Asia/Singapore": "Singapore", "Asia/Jakarta": "Indonesia",
+  "Asia/Bangkok": "Thailand", "Asia/Manila": "Philippines",
+  "Asia/Tokyo": "Japan", "Asia/Shanghai": "China",
+  "Europe/London": "United Kingdom", "Europe/Paris": "France",
+  "Europe/Berlin": "Germany", "America/New_York": "USA",
+  "America/Chicago": "USA", "America/Denver": "USA",
+  "America/Los_Angeles": "USA", "America/Toronto": "Canada",
+  "Australia/Sydney": "Australia", "Pacific/Auckland": "New Zealand"
+};
+const siteRate = new Map(); /* ip-hash -> [ts...] sirf memory me */
+function siteClean(v, n) {
+  return String(v == null ? "" : v).replace(/[<>"'\\]/g, "")
+    .trim().slice(0, n);
+}
+function siteUaInfo(ua) {
+  ua = String(ua || "");
+  const bot = /bot|crawl|spider|slurp|headless|lighthouse|pingdom|uptime/i
+    .test(ua);
+  const device = /iPad|Tablet/i.test(ua) ? "Tablet"
+    : /Mobi|Android|iPhone/i.test(ua) ? "Phone" : "Computer";
+  const browser = /Edg\//.test(ua) ? "Edge"
+    : /OPR\/|Opera/.test(ua) ? "Opera"
+    : /Firefox\//.test(ua) ? "Firefox"
+    : /Chrome\//.test(ua) ? "Chrome"
+    : /Safari\//.test(ua) ? "Safari" : "Other";
+  const os = /Android/.test(ua) ? "Android"
+    : /iPhone|iPad/.test(ua) ? "iOS"
+    : /Windows/.test(ua) ? "Windows"
+    : /Mac OS/.test(ua) ? "macOS"
+    : /Linux/.test(ua) ? "Linux" : "Other";
+  return { bot, device, browser, os };
+}
+function siteRecordVisit(req, d) {
+  const ua = siteUaInfo(req.headers["user-agent"]);
+  if (ua.bot) return { ok: true, ignored: "bot" };
+  const sid = siteClean(d.sid, 64), vid = siteClean(d.vid, 64);
+  if (!/^[A-Za-z0-9_-]{8,64}$/.test(sid)) return null;
+  if (!Array.isArray(store.siteVisits)) store.siteVisits = [];
+  const sidH = sha256("site-sid:" + sid).slice(0, 24);
+  const vidH = /^[A-Za-z0-9_-]{8,64}$/.test(vid)
+    ? sha256("site-vid:" + vid).slice(0, 24) : sidH;
+  const t = now();
+  let v = store.siteVisits.find((x) => x && x.id === sidH);
+  const page = siteClean(d.page, 120) || "/";
+  if (!v) {
+    const tz = siteClean(d.tz, 64);
+    const hdrCountry = siteClean(req.headers["cf-ipcountry"] ||
+      req.headers["x-country-code"] || "", 40);
+    const hdrCity = siteClean(decodeURIComponent(String(
+      req.headers["cf-ipcity"] ||
+      req.headers["x-vercel-ip-city"] || "")), 60);
+    let refHost = "";
+    try { refHost = new URL(String(d.ref || "")).hostname; }
+    catch (e) {}
+    v = { id: sidH, vid: vidH, firstAt: t, lastAt: t,
+      durationSec: 0, pageViews: 0, pages: [],
+      device: ua.device, browser: ua.browser, os: ua.os,
+      lang: siteClean(d.lang, 20), tz,
+      country: hdrCountry && hdrCountry !== "XX" ? hdrCountry
+        : (SITE_TZ_COUNTRY[tz] || "Unknown"),
+      city: hdrCity || (tz.includes("/")
+        ? tz.split("/").pop().replace(/_/g, " ") : "Unknown"),
+      countrySource: hdrCountry && hdrCountry !== "XX"
+        ? "header" : "timezone",
+      refHost: siteClean(refHost, 80) || "Direct",
+      screenW: Math.max(0, Math.min(10000,
+        parseInt(d.sw, 10) || 0)) };
+    store.siteVisits.push(v);
+    /* 90 din se purana + 5000 se zyada session hatao */
+    const cut = t - 90 * 24 * 3600 * 1000;
+    store.siteVisits = store.siteVisits
+      .filter((x) => x && x.lastAt >= cut).slice(-5000);
+  }
+  v.lastAt = t;
+  const dur = Math.max(0, Math.min(86400,
+    parseInt(d.dur, 10) || 0));
+  if (dur > v.durationSec) v.durationSec = dur;
+  if (d.t === "view") {
+    v.pageViews++;
+    if (!v.pages.includes(page) && v.pages.length < 20)
+      v.pages.push(page);
+  }
+  saveStore();
+  return { ok: true };
+}
+function siteAnalyticsSummary() {
+  const list = Array.isArray(store.siteVisits)
+    ? store.siteVisits : [];
+  const t = now(), DAY = 24 * 3600 * 1000;
+  const istDay = (ts) => new Date(ts + 5.5 * 3600 * 1000)
+    .toISOString().slice(0, 10);
+  const todayKey = istDay(t);
+  function agg(rows) {
+    const uniq = new Set(rows.map((r) => r.vid));
+    const dur = rows.reduce((a, r) => a + (r.durationSec || 0), 0);
+    return { visits: rows.length, uniqueVisitors: uniq.size,
+      pageViews: rows.reduce((a, r) => a + (r.pageViews || 0), 0),
+      avgDurationSec: rows.length
+        ? Math.round(dur / rows.length) : 0,
+      totalDurationSec: dur };
+  }
+  function top(keyFn, rows) {
+    const m = {};
+    rows.forEach((r) => { const k = keyFn(r) || "Unknown";
+      m[k] = (m[k] || 0) + 1; });
+    return Object.entries(m).map(([name, count]) =>
+      ({ name, count })).sort((a, b) => b.count - a.count)
+      .slice(0, 10);
+  }
+  const last30 = list.filter((r) => r.firstAt >= t - 30 * DAY);
+  const daily = [];
+  for (let i = 13; i >= 0; i--) {
+    const key = istDay(t - i * DAY);
+    const rows = list.filter((r) => istDay(r.firstAt) === key);
+    daily.push({ date: key, visits: rows.length,
+      uniqueVisitors: new Set(rows.map((r) => r.vid)).size });
+  }
+  return { ok: true, version: VERSION, serverTime: t,
+    liveNow: list.filter((r) => r.lastAt >= t - 120000).length,
+    today: agg(list.filter((r) => istDay(r.firstAt) === todayKey)),
+    last7Days: agg(list.filter((r) => r.firstAt >= t - 7 * DAY)),
+    last30Days: agg(last30),
+    allTime: agg(list),
+    daily,
+    topPages: top((r) => (r.pages && r.pages[0]) || "/", last30),
+    topCountries: top((r) => r.country, last30),
+    topCities: top((r) => r.city, last30),
+    devices: top((r) => r.device, last30),
+    browsers: top((r) => r.browser, last30),
+    systems: top((r) => r.os, last30),
+    referrers: top((r) => r.refHost, last30),
+    recent: list.slice(-50).reverse().map((r) => ({
+      firstAt: r.firstAt, lastAt: r.lastAt,
+      durationSec: r.durationSec || 0,
+      pageViews: r.pageViews || 0, pages: r.pages || [],
+      device: r.device, browser: r.browser, os: r.os,
+      lang: r.lang, country: r.country, city: r.city,
+      countrySource: r.countrySource, refHost: r.refHost })),
+    note: "Country/city from proxy header when available, " +
+      "otherwise estimated from the visitor time zone. " +
+      "No name, email or IP is stored." };
+}
+
 const server = http.createServer((req, res) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
@@ -8078,6 +8255,52 @@ const server = http.createServer((req, res) => {
     const u = new URL(req.url, "http://localhost");
     pathname = u.pathname; query = u.searchParams;
   } catch (e) { /* keep raw req.url */ }
+  if (pathname === "/site-visit" && req.method === "POST") {
+    /* Website analytics beacon (public, CORS upar set hai).
+       Sirf official website origin; rate limit memory me. */
+    const origin = String(req.headers.origin || "");
+    if (origin && origin !== "https://grenyte-clifffall.cloud.run" &&
+        !/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
+      sendJsonStatus(res, 403, { ok: false, error: "bad origin" });
+      return;
+    }
+    const ipH = sha256("site-ip:" +
+      String(req.headers["x-forwarded-for"] ||
+        req.socket.remoteAddress || "")).slice(0, 16);
+    const tNow = now();
+    const hits = (siteRate.get(ipH) || [])
+      .filter((x) => x > tNow - 60000);
+    if (hits.length >= 120) {
+      sendJsonStatus(res, 429, { ok: false, error: "slow down" });
+      return;
+    }
+    hits.push(tNow); siteRate.set(ipH, hits);
+    if (siteRate.size > 5000) siteRate.clear();
+    let body = "", tooBig = false;
+    req.on("data", (c) => { body += c;
+      if (body.length > 4096) { tooBig = true; req.destroy(); } });
+    req.on("end", () => {
+      if (tooBig) return;
+      let d = null;
+      try { d = JSON.parse(body || "{}"); } catch (e) {}
+      if (!d || typeof d !== "object") {
+        sendJsonStatus(res, 400, { ok: false, error: "bad json" });
+        return;
+      }
+      const out = siteRecordVisit(req, d);
+      if (!out) {
+        sendJsonStatus(res, 400, { ok: false, error: "bad sid" });
+        return;
+      }
+      sendJson(res, out);
+    });
+    req.on("error", () => {});
+    return;
+  }
+  if (pathname === "/admin/site-analytics") {
+    if (!adminReadGate(req, res)) return;
+    sendJson(res, siteAnalyticsSummary()); return;
+  }
   if (pathname === "/messages" && req.method === "GET") {
     /* public: game client inbox (Official Rewards/Event/Notice) */
     const catRaw = query.get("category");
