@@ -77,7 +77,7 @@ const DATA_FILE = process.env.DATA_FILE ||
     : path.join(__dirname, "data-" + ROLE + ".json"));
 const MAX_ROOM = 4; /* one squad */
 const GRACE_MS = 120000; /* reconnect window mid-match (network drop) */
-const VERSION = "2.33.0";
+const VERSION = "2.34.0";
 /* Knockdown bleed-out (owner 30 Dec 2026): PUBG Mobile rate —
    1st knock 120s, 2nd 77s, 3rd 50s, 4th 35s, 5th+ 21s.
    Client knock_bleed.gd me wahi table hai; bleed = bacha samay
@@ -94,7 +94,7 @@ function startKnock(e) {
   e.bleed = knockBleedSeconds(e.knockCount);
 }
 const CAPS = ["auth", "cloud", "authdmg", "party", "voice", "google", "reset", "admin", "messages", "worldchat", "redeem", "catalog", "control", "events", "bans", "mailbox", "matchmaking70", "store", "missions", "pass", "leaderboard", "spectate", "avatar", "fcm", "servermode", "passconfig", "gameconfig", "suspend", "gaminguid", "matchmakingpool", "billboard", "adminstats", "lobbymusic", "mailinbox", "frienddm", "giftcoins", "matchhistory", "equippedsync", "tdm4v4", "rankedflag", "anticheat", "zoneauth", "communitychat", "contentupdate", "matchsim",
-  "earlyleaver", "merit", "rejoinpopup", "fcmpush", "sociallinks", "rejoinleaderboard", "ranksystem", "rankrewards", "offlinepush", "teammateinspect", "newmaplaunch", "match70", "modecounts", "weaponswap", "zonefix", "hudcloud", "relayfix", "hudlastupload", "matchid", "crashreport", "historymatchid", "stacktrace", "websiteanalytics","websiteanalytics2","playerdata","playercrashes"];
+  "earlyleaver", "merit", "rejoinpopup", "fcmpush", "sociallinks", "rejoinleaderboard", "ranksystem", "rankrewards", "offlinepush", "teammateinspect", "newmaplaunch", "match70", "modecounts", "weaponswap", "zonefix", "hudcloud", "relayfix", "hudlastupload", "matchid", "crashreport", "historymatchid", "stacktrace", "websiteanalytics","websiteanalytics2","playerdata","playercrashes","voicereport"];
 const MODES = ["classic", "quick", "longshot", "tdm"];
 const MAPS = ["last", "desert", "snow", "small", "volcano"];
 const SESSION_MS = 180 * 24 * 3600 * 1000;
@@ -157,7 +157,8 @@ let store = { players: {}, friends: {}, requests: {}, aliases: {},
   worldChat: [], communityChat: [], redeemCodes: [], catalogItems: [],
   bans: {}, mutes: {}, gameControl: null, events: [],
   playerMailbox: {}, audit: [], matchHistory: {}, crashReports: [],
-  siteVisits: [], playerData: {}, playerEvents: [] };
+  siteVisits: [], playerData: {}, playerEvents: [],
+  voiceReports: [] };
 try {
   const raw = JSON.parse(fs.readFileSync(DATA_FILE, "utf8"));
   if (raw && typeof raw === "object") store = Object.assign(store, raw);
@@ -173,6 +174,7 @@ try {
   if (!Array.isArray(store.siteVisits)) store.siteVisits = [];
   if (!store.playerData || typeof store.playerData !== "object" || Array.isArray(store.playerData)) store.playerData = {};
   if (!Array.isArray(store.playerEvents)) store.playerEvents = [];
+  if (!Array.isArray(store.voiceReports)) store.voiceReports = [];
   ["bans", "mutes", "playerMailbox", "matchHistory"].forEach((k) => {
     if (!store[k] || typeof store[k] !== "object" || Array.isArray(store[k]))
       store[k] = {};
@@ -8696,6 +8698,151 @@ const server = http.createServer((req, res) => {
     sendJson(res, { ok: true, version: VERSION,
       serverTime: now(), uid, count: list.length,
       diagnostics: diag, crashes: list });
+    return;
+  }
+  /* Voice report (boss order 2 Jan 2027): voice chat normal
+     me record NAHI hota. Player report dabaye tabhi uske
+     phone ki RAM me rakhe aakhri ~15 second (16kHz mono
+     PCM) yahan aate hain, Admin token gate ke peeche sun
+     sakta hai. Privacy policy me saaf likha hai. 30 din
+     baad khud delete, zyada se zyada 200 report. */
+  if (pathname === "/voice-report" && req.method === "POST") {
+    let body = "", tooBig = false;
+    req.on("data", (c) => { body += c;
+      if (body.length > 1500000) { tooBig = true; req.destroy(); } });
+    req.on("end", () => {
+      if (tooBig) return;
+      let d = null;
+      try { d = JSON.parse(body || "{}"); } catch (e) {}
+      if (!d || typeof d !== "object") {
+        sendJsonStatus(res, 400, { ok: false, error: "bad json" });
+        return;
+      }
+      const uid = pdClean(d.uid, 80);
+      if (!pdAuthOk(uid, d)) {
+        sendJsonStatus(res, 401, { ok: false,
+          error: "unknown player or bad token" });
+        return;
+      }
+      const audio = String(d.audio || "");
+      /* 15s @16kHz int16 = 480000 byte, base64 ~640000 char.
+         20s se zyada kabhi nahi. */
+      if (audio.length < 1000 || audio.length > 900000 ||
+          !/^[A-Za-z0-9+/=]+$/.test(audio)) {
+        sendJsonStatus(res, 400, { ok: false,
+          error: "bad audio" });
+        return;
+      }
+      const pcmBytes = Math.floor(audio.length * 3 / 4);
+      const seconds = Math.round(pcmBytes / 32000 * 10) / 10;
+      if (seconds < 0.5 || seconds > 20) {
+        sendJsonStatus(res, 400, { ok: false,
+          error: "bad audio length" });
+        return;
+      }
+      if (!Array.isArray(store.voiceReports))
+        store.voiceReports = [];
+      const t = now(), DAY = 24 * 3600 * 1000;
+      store.voiceReports = store.voiceReports
+        .filter((r) => t - (r.at || 0) < 30 * DAY);
+      const recent = store.voiceReports.filter((r) =>
+        r.reporterUid === uid && t - (r.at || 0) < 3600 * 1000);
+      if (recent.length >= 10) {
+        sendJsonStatus(res, 429, { ok: false,
+          error: "too many reports, try later" });
+        return;
+      }
+      const rec = {
+        id: crypto.randomBytes(8).toString("hex"),
+        at: t,
+        reporterUid: uid,
+        reporterName: pdClean(d.reporterName, 40),
+        reportedUid: pdClean(d.reportedUid, 80),
+        reportedName: pdClean(d.reportedName, 40),
+        matchId: pdClean(d.matchId, 16),
+        mode: pdClean(d.mode, 16),
+        reason: pdClean(d.reason, 40) || "voice_abuse",
+        sampleRate: 16000, seconds, audio,
+        status: "new", reviewedAt: 0,
+      };
+      store.voiceReports.push(rec);
+      if (store.voiceReports.length > 200)
+        store.voiceReports = store.voiceReports.slice(-200);
+      saveStore();
+      adminLog("warn", "voice report " + rec.reportedName +
+        " by " + rec.reporterName + " " + seconds + "s");
+      sendJson(res, { ok: true, id: rec.id, seconds });
+    });
+    req.on("error", () => {});
+    return;
+  }
+  if (pathname === "/admin/voice-reports") {
+    if (!adminReadGate(req, res)) return;
+    const list = (store.voiceReports || []).slice().reverse()
+      .slice(0, 100).map((r) => {
+        const { audio, ...meta } = r;
+        return meta;
+      });
+    sendJson(res, { ok: true, version: VERSION,
+      serverTime: now(), count: list.length, reports: list });
+    return;
+  }
+  if (pathname === "/admin/voice-report-audio") {
+    if (!adminReadGate(req, res)) return;
+    const id = pdClean(query.get("id") || "", 32);
+    const rec = (store.voiceReports || [])
+      .find((r) => r.id === id);
+    if (!rec) {
+      sendJsonStatus(res, 404, { ok: false,
+        error: "report not found" });
+      return;
+    }
+    const pcm = Buffer.from(rec.audio || "", "base64");
+    const wav = Buffer.alloc(44 + pcm.length);
+    wav.write("RIFF", 0); wav.writeUInt32LE(36 + pcm.length, 4);
+    wav.write("WAVEfmt ", 8); wav.writeUInt32LE(16, 16);
+    wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
+    wav.writeUInt32LE(16000, 24); wav.writeUInt32LE(32000, 28);
+    wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34);
+    wav.write("data", 36); wav.writeUInt32LE(pcm.length, 40);
+    pcm.copy(wav, 44);
+    res.writeHead(200, { "Content-Type": "audio/wav",
+      "Content-Length": wav.length,
+      "Cache-Control": "no-store" });
+    res.end(wav);
+    return;
+  }
+  if (pathname === "/admin/voice-report-action" &&
+      req.method === "POST") {
+    if (!adminGate(req, res)) return;
+    let body = "";
+    req.on("data", (c) => { body += c;
+      if (body.length > 65536) req.destroy(); });
+    req.on("end", () => {
+      let d = null;
+      try { d = JSON.parse(body || "{}"); } catch (e) {}
+      const id = pdClean(d && d.id, 32);
+      const action = pdClean(d && d.action, 20);
+      const list = store.voiceReports || [];
+      const idx = list.findIndex((r) => r.id === id);
+      if (idx < 0) {
+        sendJsonStatus(res, 404, { ok: false,
+          error: "report not found" });
+        return;
+      }
+      if (action === "delete") list.splice(idx, 1);
+      else if (action === "reviewed" || action === "dismissed") {
+        list[idx].status = action;
+        list[idx].reviewedAt = now();
+      } else {
+        sendJsonStatus(res, 400, { ok: false,
+          error: "bad action" });
+        return;
+      }
+      saveStore();
+      sendJson(res, { ok: true });
+    });
+    req.on("error", () => {});
     return;
   }
   if (pathname === "/messages" && req.method === "GET") {
