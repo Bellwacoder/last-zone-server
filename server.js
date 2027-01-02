@@ -77,7 +77,7 @@ const DATA_FILE = process.env.DATA_FILE ||
     : path.join(__dirname, "data-" + ROLE + ".json"));
 const MAX_ROOM = 4; /* one squad */
 const GRACE_MS = 120000; /* reconnect window mid-match (network drop) */
-const VERSION = "2.32.0";
+const VERSION = "2.33.0";
 /* Knockdown bleed-out (owner 30 Dec 2026): PUBG Mobile rate —
    1st knock 120s, 2nd 77s, 3rd 50s, 4th 35s, 5th+ 21s.
    Client knock_bleed.gd me wahi table hai; bleed = bacha samay
@@ -94,7 +94,7 @@ function startKnock(e) {
   e.bleed = knockBleedSeconds(e.knockCount);
 }
 const CAPS = ["auth", "cloud", "authdmg", "party", "voice", "google", "reset", "admin", "messages", "worldchat", "redeem", "catalog", "control", "events", "bans", "mailbox", "matchmaking70", "store", "missions", "pass", "leaderboard", "spectate", "avatar", "fcm", "servermode", "passconfig", "gameconfig", "suspend", "gaminguid", "matchmakingpool", "billboard", "adminstats", "lobbymusic", "mailinbox", "frienddm", "giftcoins", "matchhistory", "equippedsync", "tdm4v4", "rankedflag", "anticheat", "zoneauth", "communitychat", "contentupdate", "matchsim",
-  "earlyleaver", "merit", "rejoinpopup", "fcmpush", "sociallinks", "rejoinleaderboard", "ranksystem", "rankrewards", "offlinepush", "teammateinspect", "newmaplaunch", "match70", "modecounts", "weaponswap", "zonefix", "hudcloud", "relayfix", "hudlastupload", "matchid", "crashreport", "historymatchid", "stacktrace", "websiteanalytics","websiteanalytics2","playerdata"];
+  "earlyleaver", "merit", "rejoinpopup", "fcmpush", "sociallinks", "rejoinleaderboard", "ranksystem", "rankrewards", "offlinepush", "teammateinspect", "newmaplaunch", "match70", "modecounts", "weaponswap", "zonefix", "hudcloud", "relayfix", "hudlastupload", "matchid", "crashreport", "historymatchid", "stacktrace", "websiteanalytics","websiteanalytics2","playerdata","playercrashes"];
 const MODES = ["classic", "quick", "longshot", "tdm"];
 const MAPS = ["last", "desert", "snow", "small", "volcano"];
 const SESSION_MS = 180 * 24 * 3600 * 1000;
@@ -8554,6 +8554,12 @@ function pdSummary(){
       deviceIdHash:r.deviceIdHash||"",
       androidIdHash:r.androidIdHash||"",
       integrity:r.integrity||"",
+      crashCount:(store.crashReports||[])
+        .filter(c=>c.uid&&c.uid===r.uid).length,
+      lastCrashAt:(()=>{const cs=(store.crashReports||[])
+        .filter(c=>c.uid&&c.uid===r.uid);
+        return cs.length?Math.max(...cs.map(c=>
+          (c.crashUnix||0)*1000)):0;})(),
       searches:(r.searches||[]).slice(0,10),
       purchases:(r.purchases||[]).slice(0,10),
       activity:r.activity||{}})),
@@ -8649,6 +8655,48 @@ const server = http.createServer((req, res) => {
   if (pathname === "/admin/player-data") {
     if (!adminReadGate(req, res)) return;
     sendJson(res, pdSummary()); return;
+  }
+  /* Per-player crash + diagnostics (boss order 2 Jan 2027):
+     Admin Player Data me player tap -> usi player ki crash
+     history. Crash report me ab uid aata hai (game bhejta
+     hai, privacy policy me likha hai); purani report me uid
+     nahi hai, wo kisi player se jodi nahi jaati — nakli
+     jod nahi banta. Token gate ke peeche hai. */
+  if (pathname === "/admin/player-crashes") {
+    if (!adminReadGate(req, res)) return;
+    const uid = pdClean(query.get("uid") || "", 80);
+    if (!uid) {
+      sendJsonStatus(res, 400, { ok: false, error: "uid needed" });
+      return;
+    }
+    const list = (store.crashReports || [])
+      .filter((c) => c.uid && c.uid === uid)
+      .slice().reverse().slice(0, 100);
+    const diag = {
+      total: list.length,
+      lastCrashAt: list.length
+        ? Math.max(...list.map((c) => (c.crashUnix || 0) * 1000)) : 0,
+      modes: {}, arenas: {}, versions: {},
+      thermalCount: list.filter((c) => c.thermal).length,
+      lowMemCount: list.filter((c) => c.lowMem === 1).length,
+      avgFps: list.length ? Math.round(list.reduce(
+        (a, c) => a + (c.fpsNow > 0 ? c.fpsNow : 0), 0) /
+        Math.max(1, list.filter((c) => c.fpsNow > 0).length)) : 0,
+      minFreeRamMb: list.length ? Math.min(...list.map(
+        (c) => c.availMb >= 0 ? c.availMb : 99999)) : -1,
+    };
+    if (diag.minFreeRamMb === 99999) diag.minFreeRamMb = -1;
+    list.forEach((c) => {
+      if (c.mode) diag.modes[c.mode] = (diag.modes[c.mode] || 0) + 1;
+      if (c.arena) diag.arenas[c.arena] =
+        (diag.arenas[c.arena] || 0) + 1;
+      if (c.gameVersion) diag.versions[c.gameVersion] =
+        (diag.versions[c.gameVersion] || 0) + 1;
+    });
+    sendJson(res, { ok: true, version: VERSION,
+      serverTime: now(), uid, count: list.length,
+      diagnostics: diag, crashes: list });
+    return;
   }
   if (pathname === "/messages" && req.method === "GET") {
     /* public: game client inbox (Official Rewards/Event/Notice) */
@@ -9885,8 +9933,10 @@ const server = http.createServer((req, res) => {
   }
   /* Crash reports (boss order 1 Jan 2027 raat): game agle
      boot par pichle crash ka record yahan bhejta hai
-     (POST /crash-report, naam/email/UID kabhi nahi —
-     server sirf whitelist wale field rakhta hai), Admin
+     (POST /crash-report, naam/email kabhi nahi; uid
+     2 Jan 2027 se aata hai taaki Admin Player Data me
+     player ki crash history dikhe, privacy policy me
+     likha hai — server sirf whitelist field rakhta hai), Admin
      app GET /admin/crashes se padhta hai. Asli stack
      trace Firebase Crashlytics console me hai; ye usi
      crash ki game-haalat wali copy hai. */
@@ -9909,6 +9959,7 @@ const server = http.createServer((req, res) => {
         id: crypto.randomBytes(8).toString("hex"),
         receivedAt: now(),
         crashUnix: num(d.crash_unix),
+        uid: str(d.uid, 80),
         matchId: str(d.match_id, 16),
         gameVersion: str(d.game_version, 16),
         mode: str(d.mode, 16), arena: str(d.arena, 32),

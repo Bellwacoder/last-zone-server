@@ -37,7 +37,7 @@ function req(method,p,body,headers){
   for(let i=0;i<50;i++){try{const h=await req("GET","/health");
    if(h.status===200)break;}catch(e){} await sleep(200);}
   const h=await req("GET","/health");
-  ok("version 2.32.0",h.json.version==="2.32.0",h.json.version);
+  ok("version 2.33.0",h.json.version==="2.33.0",h.json.version);
   ok("cap playerdata",h.json.caps.includes("playerdata"));
   let r=await req("POST","/player-data",{uid:"123456789",
    deviceToken:"wrong-token-1234567890-abcd",profile:{},events:[]});
